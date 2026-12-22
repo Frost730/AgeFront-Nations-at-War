@@ -55,7 +55,8 @@ describe('AI Difficulty Tiers & Dragon Troops Training System', () => {
         state: 'idle',
         attackCooldown: 0,
         gatherCooldown: 0,
-        facingAngle: 0
+        facingAngle: 0,
+        carriedResourceAmount: 0
       });
     }
 
@@ -113,10 +114,12 @@ describe('AI Difficulty Tiers & Dragon Troops Training System', () => {
       type: 'fort',
       x: tc.x + 6,
       y: tc.y,
+      width: 4,
+      height: 4,
       hp: 1200,
       maxHp: 1200,
       isConstructed: true,
-      constructionProgress: 1,
+      constructionProgress: 100,
       productionQueue: []
     });
 

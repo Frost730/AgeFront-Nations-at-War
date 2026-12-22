@@ -77,7 +77,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
         state: 'idle',
         attackCooldown: 0,
         gatherCooldown: 0,
-        facingAngle: 0
+        facingAngle: 0,
+        carriedResourceAmount: 0
       });
     });
 
@@ -94,7 +95,7 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
   });
 
   it('launches a coordinated assault wave with combined-arms when military threshold is met', () => {
-    const enemyState = sim.getAIState('p_enemy')!;
+    const enemyState = sim.getAIState('p_enemy')!; const _htc = Array.from(sim.buildings.values()).find(b => b.ownerId === 'p_human' && b.type === 'town_centre'); if (_htc) (sim as any).teamDiscoveredEntities.get(2)?.add(_htc.id);
 
     // Spawn 10 military units at the rally point to satisfy waveThreshold for Hard AI
     for (let i = 0; i < 10; i++) {
@@ -111,7 +112,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
         state: 'idle',
         attackCooldown: 0,
         gatherCooldown: 0,
-        facingAngle: 0
+        facingAngle: 0,
+        carriedResourceAmount: 0
       });
     }
 
@@ -149,7 +151,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
         state: 'idle',
         attackCooldown: 0,
         gatherCooldown: 0,
-        facingAngle: 0
+        facingAngle: 0,
+        carriedResourceAmount: 0
       });
     }
 
@@ -167,7 +170,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Run AI update ticks
@@ -202,7 +206,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
         state: 'idle',
         attackCooldown: 0,
         gatherCooldown: 0,
-        facingAngle: 0
+        facingAngle: 0,
+        carriedResourceAmount: 0
       });
     }
 
@@ -220,7 +225,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Run AI cycle: should detect threat and switch to defend
@@ -261,7 +267,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Spawn a human worker gathering resources
@@ -278,10 +285,11 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'gathering',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
-    const enemyState = sim.getAIState('p_enemy')!;
+    const enemyState = sim.getAIState('p_enemy')!; (sim as any).teamDiscoveredEntities.get(2)?.add(humanWorkerId);
     // Advance tick so harass cooldown is satisfied
     enemyState.lastHarassTick = 0;
     sim.currentTick = 1000;
@@ -314,7 +322,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Spawn an enemy basic infantry at dist 3
@@ -331,7 +340,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Spawn an enemy cavalry slightly further at dist 4.5
@@ -349,7 +359,8 @@ describe('AI Tactical Intelligence & Cooperative Attack Patterns', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Run 1 simulation tick (auto-aggro triggers during updateUnits)

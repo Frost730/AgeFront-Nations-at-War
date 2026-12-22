@@ -3,34 +3,106 @@ export class SoundManager {
   private sfxVolume: number = 0.5;
   private musicVolume: number = 0.3;
   private isMuted: boolean = false;
+  private hornsEnabled: boolean = true;
+  private vocalsEnabled: boolean = true;
+  private ambientEnabled: boolean = true;
   private isMusicPlaying: boolean = false;
   private musicInterval: any = null;
 
   constructor() {
-    const savedSfx = localStorage.getItem('agefront_sfx_vol');
-    const savedMusic = localStorage.getItem('agefront_music_vol');
-    if (savedSfx !== null) this.sfxVolume = parseFloat(savedSfx);
-    if (savedMusic !== null) this.musicVolume = parseFloat(savedMusic);
+    try {
+      const savedSfx = localStorage.getItem('agefront_sfx_vol');
+      const savedMusic = localStorage.getItem('agefront_music_vol');
+      const parsedSfx = savedSfx !== null ? parseFloat(savedSfx) : NaN;
+      const parsedMusic = savedMusic !== null ? parseFloat(savedMusic) : NaN;
+      if (Number.isFinite(parsedSfx)) this.sfxVolume = Math.max(0, Math.min(1, parsedSfx));
+      if (Number.isFinite(parsedMusic)) this.musicVolume = Math.max(0, Math.min(1, parsedMusic));
+
+      const savedHorns = localStorage.getItem('agefront_audio_horns');
+      const savedVocals = localStorage.getItem('agefront_audio_vocals');
+      const savedAmbient = localStorage.getItem('agefront_audio_ambient');
+      if (savedHorns !== null) this.hornsEnabled = savedHorns !== 'false';
+      if (savedVocals !== null) this.vocalsEnabled = savedVocals !== 'false';
+      if (savedAmbient !== null) this.ambientEnabled = savedAmbient !== 'false';
+    } catch {
+      // localStorage may be unavailable in restricted browser contexts
+    }
   }
 
   private initContext(): void {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      this.ctx = new AudioCtx();
+    try {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!AudioCtx) return;
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    } catch {
+      // AudioContext may be blocked before user gesture or unsupported
     }
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume();
-    }
+  }
+
+  public getSfxVolume(): number {
+    return this.sfxVolume;
+  }
+
+  public getMusicVolume(): number {
+    return this.musicVolume;
+  }
+
+  public isSfxMuted(): boolean {
+    return this.isMuted;
+  }
+
+  public areHornsEnabled(): boolean {
+    return this.hornsEnabled;
+  }
+
+  public areVocalsEnabled(): boolean {
+    return this.vocalsEnabled;
+  }
+
+  public isAmbientEnabled(): boolean {
+    return this.ambientEnabled;
+  }
+
+  public setHornsEnabled(enabled: boolean): void {
+    this.hornsEnabled = Boolean(enabled);
+    try {
+      localStorage.setItem('agefront_audio_horns', String(this.hornsEnabled));
+    } catch {}
+  }
+
+  public setVocalsEnabled(enabled: boolean): void {
+    this.vocalsEnabled = Boolean(enabled);
+    try {
+      localStorage.setItem('agefront_audio_vocals', String(this.vocalsEnabled));
+    } catch {}
+  }
+
+  public setAmbientEnabled(enabled: boolean): void {
+    this.ambientEnabled = Boolean(enabled);
+    try {
+      localStorage.setItem('agefront_audio_ambient', String(this.ambientEnabled));
+    } catch {}
   }
 
   public setSfxVolume(vol: number): void {
-    this.sfxVolume = Math.max(0, Math.min(1, vol));
-    localStorage.setItem('agefront_sfx_vol', this.sfxVolume.toString());
+    const safeVol = Number.isFinite(vol) ? vol : 0.5;
+    this.sfxVolume = Math.max(0, Math.min(1, safeVol));
+    try {
+      localStorage.setItem('agefront_sfx_vol', this.sfxVolume.toString());
+    } catch {}
   }
 
   public setMusicVolume(vol: number): void {
-    this.musicVolume = Math.max(0, Math.min(1, vol));
-    localStorage.setItem('agefront_music_vol', this.musicVolume.toString());
+    const safeVol = Number.isFinite(vol) ? vol : 0.3;
+    this.musicVolume = Math.max(0, Math.min(1, safeVol));
+    try {
+      localStorage.setItem('agefront_music_vol', this.musicVolume.toString());
+    } catch {}
   }
 
   public toggleMute(): boolean {
@@ -145,7 +217,7 @@ export class SoundManager {
    * Smooth, authoritative unit voice commentary for selection & tactical orders.
    */
   public playUnitVocalBark(type: 'select' | 'move' | 'attack' | 'work', unitType: string = 'basic_infantry'): void {
-    if (this.isMuted || this.sfxVolume <= 0) return;
+    if (this.isMuted || this.sfxVolume <= 0 || !this.vocalsEnabled) return;
     const now = performance.now();
     if (now - this.lastVocalBarkTime < 1100) return; // 1.1s natural pause
     this.lastVocalBarkTime = now;
@@ -192,8 +264,8 @@ export class SoundManager {
     }
   }
 
-  public playSelect(unitType?: string): void {
-    if (this.isMuted || this.sfxVolume <= 0) return;
+  public playSelect(_unitType?: string, ignoreToggle: boolean = false): void {
+    if (this.isMuted || this.sfxVolume <= 0 || (!ignoreToggle && !this.hornsEnabled)) return;
     this.initContext();
     if (!this.ctx) return;
 
@@ -753,7 +825,7 @@ export class SoundManager {
     let noteIndex = 0;
 
     this.musicInterval = setInterval(() => {
-      if (this.isMuted || this.musicVolume <= 0 || !this.ctx) return;
+      if (this.isMuted || !this.ambientEnabled || this.musicVolume <= 0 || !this.ctx) return;
 
       const freq = scale[noteIndex % scale.length];
       noteIndex = (noteIndex + Math.floor(Math.random() * 3 + 1)) % scale.length;

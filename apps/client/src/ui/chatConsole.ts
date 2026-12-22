@@ -1,5 +1,8 @@
+import { ChatMessagePayload, escapeHtml } from '@agefront/shared';
+
 export interface ChatConsoleCallbacks {
   onSubmit: (text: string) => { success: boolean; message: string; effect?: string };
+  onSendChat?: (channel: 'team' | 'all', text: string) => void;
   onNotification?: (msg: string) => void;
   onOpen?: () => void;
   onClose?: () => void;
@@ -7,6 +10,8 @@ export interface ChatConsoleCallbacks {
 
 export class ChatConsole {
   private container: HTMLDivElement;
+  private titleElem: HTMLSpanElement;
+  private channelBtn: HTMLButtonElement;
   private inputElem: HTMLInputElement;
   private logElem: HTMLDivElement;
   private callbacks: ChatConsoleCallbacks;
@@ -14,6 +19,7 @@ export class ChatConsole {
   private isOpen: boolean = false;
   private isSinglePlayer: boolean = false;
   private inGame: boolean = false;
+  private chatChannel: 'team' | 'all' = 'team';
 
   private history: string[] = [];
   private historyIndex: number = -1;
@@ -44,7 +50,6 @@ export class ChatConsole {
       user-select: none;
     `;
 
-    // 4 Corner Rivets
     ['tl', 'tr', 'bl', 'br'].forEach(pos => {
       const rivet = document.createElement('div');
       rivet.className = `aoe-corner-rivet aoe-corner-rivet-${pos}`;
@@ -60,7 +65,6 @@ export class ChatConsole {
       this.container.appendChild(rivet);
     });
 
-    // Header / Title bar
     const header = document.createElement('div');
     header.style.cssText = `
       display: flex;
@@ -74,13 +78,15 @@ export class ChatConsole {
       padding-bottom: 4px;
       font-family: 'Cinzel', serif;
     `;
-    header.innerHTML = `
-      <span>🏛️ COMMAND CONSOLE & CHEATS</span>
-      <span style="font-size: 9.5px; color: #78350f; font-family: 'Inter', sans-serif; font-weight: 600;">[ENTER] Send · [ESC] Close · [↑/↓] History</span>
-    `;
+    this.titleElem = document.createElement('span');
+    this.titleElem.textContent = '🏛️ COMMAND CONSOLE & CHEATS';
+    const hintElem = document.createElement('span');
+    hintElem.style.cssText = "font-size: 9.5px; color: #78350f; font-family: 'Inter', sans-serif; font-weight: 600;";
+    hintElem.textContent = '[ENTER] Send · [ESC] Close · [↑/↓] History';
+    header.appendChild(this.titleElem);
+    header.appendChild(hintElem);
     this.container.appendChild(header);
 
-    // Message Log
     this.logElem = document.createElement('div');
     this.logElem.className = 'aoe-parchment-inner';
     this.logElem.style.cssText = `
@@ -97,16 +103,26 @@ export class ChatConsole {
     `;
     this.container.appendChild(this.logElem);
 
-    // Initial welcome log
-    this.addLogMessage('system', 'Rise of Nations Commander Console active. Type cheat codes or "cheat help".');
+    this.addLogMessage('system', 'Commander Console active. Single-player supports "cheat help".');
 
-    // Input Bar
     const inputRow = document.createElement('div');
     inputRow.style.cssText = `
       display: flex;
       align-items: center;
       gap: 6px;
     `;
+
+    this.channelBtn = document.createElement('button');
+    this.channelBtn.className = 'aoe-btn-crimson';
+    this.channelBtn.textContent = 'TEAM';
+    this.channelBtn.title = 'Toggle between Team chat and All chat';
+    this.channelBtn.style.cssText = 'padding: 4px 8px; font-size: 10px; min-width: 52px; display: none;';
+    this.channelBtn.addEventListener('click', () => {
+      this.chatChannel = this.chatChannel === 'team' ? 'all' : 'team';
+      this.channelBtn.textContent = this.chatChannel === 'team' ? 'TEAM' : 'ALL';
+      this.inputElem.focus();
+    });
+    inputRow.appendChild(this.channelBtn);
 
     const inputWrap = document.createElement('div');
     inputWrap.className = 'aoe-input';
@@ -122,10 +138,7 @@ export class ChatConsole {
     `;
 
     const prefix = document.createElement('span');
-    prefix.style.cssText = `
-      font-size: 12px;
-      color: #78350f;
-    `;
+    prefix.style.cssText = 'font-size: 12px; color: #78350f;';
     prefix.textContent = '⚔️';
     inputWrap.appendChild(prefix);
 
@@ -148,10 +161,7 @@ export class ChatConsole {
     const sendBtn = document.createElement('button');
     sendBtn.className = 'aoe-btn-crimson';
     sendBtn.textContent = 'Send ↵';
-    sendBtn.style.cssText = `
-      padding: 4px 12px;
-      font-size: 11px;
-    `;
+    sendBtn.style.cssText = 'padding: 4px 12px; font-size: 11px;';
     sendBtn.addEventListener('click', () => this.submitCurrentText());
     inputRow.appendChild(sendBtn);
 
@@ -164,24 +174,35 @@ export class ChatConsole {
   public setGameState(inGame: boolean, isSinglePlayer: boolean): void {
     this.inGame = inGame;
     this.isSinglePlayer = isSinglePlayer;
+    if (isSinglePlayer) {
+      this.titleElem.textContent = '🏛️ COMMAND CONSOLE & CHEATS';
+      this.channelBtn.style.display = 'none';
+      this.inputElem.placeholder = 'e.g. cheat resource all, cheat age advance, cheat reveal...';
+    } else {
+      this.titleElem.textContent = '💬 MULTIPLAYER WAR CHAT';
+      this.channelBtn.style.display = 'inline-block';
+      this.inputElem.placeholder = 'Send a message to your team or all players...';
+    }
     if (!inGame && this.isOpen) {
       this.close();
     }
   }
 
   private setupListeners(): void {
-    // Global key listener for Enter / Escape to open/close chat console
     window.addEventListener('keydown', (e) => {
       if (!this.inGame) return;
 
+      const activeTag = (document.activeElement?.tagName || '').toLowerCase();
+      if (!this.isOpen && (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select')) {
+        return;
+      }
+
       if (e.key === 'Enter') {
         if (!this.isOpen) {
-          // Open console
           this.open();
           e.preventDefault();
           e.stopPropagation();
         } else {
-          // If already open, submit text
           this.submitCurrentText();
           e.preventDefault();
           e.stopPropagation();
@@ -196,7 +217,6 @@ export class ChatConsole {
         return;
       }
 
-      // History navigation (Up / Down)
       if (this.isOpen && document.activeElement === this.inputElem) {
         if (e.key === 'ArrowUp') {
           e.preventDefault();
@@ -208,9 +228,9 @@ export class ChatConsole {
       }
     });
 
-    // Prevent clicks inside chat console from leaking to game map
     this.container.addEventListener('mousedown', (e) => e.stopPropagation());
     this.container.addEventListener('click', (e) => e.stopPropagation());
+    this.container.addEventListener('wheel', (e) => e.stopPropagation());
   }
 
   private navigateHistory(direction: number): void {
@@ -259,22 +279,22 @@ export class ChatConsole {
       return;
     }
 
-    // Add to history
     this.history.push(text);
     if (this.history.length > 50) this.history.shift();
 
-    // Log the entered command
-    this.addLogMessage('user', text);
-
     if (!this.isSinglePlayer) {
-      const msg = '⚠️ Cheats are strictly disabled in Multiplayer LAN matches.';
-      this.addLogMessage('error', msg);
-      this.callbacks.onNotification?.(msg);
+      if (text.toLowerCase().startsWith('cheat ')) {
+        const msg = '⚠️ Cheats are strictly disabled in Multiplayer LAN matches.';
+        this.addLogMessage('error', msg);
+        this.callbacks.onNotification?.(msg);
+      } else {
+        this.callbacks.onSendChat?.(this.chatChannel, text);
+      }
       this.close();
       return;
     }
 
-    // Execute via callback
+    this.addLogMessage('user', text);
     const result = this.callbacks.onSubmit(text);
     if (result.success) {
       this.addLogMessage('success', result.message);
@@ -287,29 +307,31 @@ export class ChatConsole {
     this.close();
   }
 
-  public addLogMessage(type: 'user' | 'system' | 'success' | 'error', text: string): void {
+  public addChatMessage(msg: ChatMessagePayload): void {
     const line = document.createElement('div');
-    line.style.cssText = `line-height: 1.35; word-break: break-word; font-family: monospace; font-size: 11px;`;
-
-    if (type === 'user') {
-      line.innerHTML = `<span style="color: #78350f; font-weight: 700;">[Commander]:</span> <span style="color: #1c0e05; font-weight: 600;">${this.escapeHtml(text)}</span>`;
-    } else if (type === 'success') {
-      line.innerHTML = `<span style="color: #166534; font-weight: 700;">👑 [Success]:</span> <span style="color: #14532d; font-weight: 600;">${this.escapeHtml(text)}</span>`;
-    } else if (type === 'error') {
-      line.innerHTML = `<span style="color: #991b1b; font-weight: 700;">⚠️ [Denied]:</span> <span style="color: #7f1d1d; font-weight: 600;">${this.escapeHtml(text)}</span>`;
-    } else {
-      line.innerHTML = `<span style="color: #854d0e; font-weight: 700;">📜 [System]:</span> <span style="color: #3b1d08;">${this.escapeHtml(text)}</span>`;
-    }
-
+    line.style.cssText = 'line-height: 1.35; word-break: break-word; font-family: sans-serif; font-size: 11px;';
+    const tagColor = msg.channel === 'team' ? '#15803d' : '#b45309';
+    const tag = msg.channel === 'team' ? '[TEAM]' : '[ALL]';
+    line.innerHTML = `<span style="color: ${tagColor}; font-weight: 800;">${tag}</span> <span style="color: ${escapeHtml(msg.color)}; font-weight: 800;">${escapeHtml(msg.senderName)}:</span> <span style="color: #1c0e05;">${escapeHtml(msg.text)}</span>`;
     this.logElem.appendChild(line);
     this.logElem.scrollTop = this.logElem.scrollHeight;
   }
 
-  private escapeHtml(str: string): string {
-    return str
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+  public addLogMessage(type: 'user' | 'system' | 'success' | 'error', text: string): void {
+    const line = document.createElement('div');
+    line.style.cssText = 'line-height: 1.35; word-break: break-word; font-family: monospace; font-size: 11px;';
+
+    if (type === 'user') {
+      line.innerHTML = `<span style="color: #78350f; font-weight: 700;">[Commander]:</span> <span style="color: #1c0e05; font-weight: 600;">${escapeHtml(text)}</span>`;
+    } else if (type === 'success') {
+      line.innerHTML = `<span style="color: #166534; font-weight: 700;">👑 [Success]:</span> <span style="color: #14532d; font-weight: 600;">${escapeHtml(text)}</span>`;
+    } else if (type === 'error') {
+      line.innerHTML = `<span style="color: #991b1b; font-weight: 700;">⚠️ [Denied]:</span> <span style="color: #7f1d1d; font-weight: 600;">${escapeHtml(text)}</span>`;
+    } else {
+      line.innerHTML = `<span style="color: #854d0e; font-weight: 700;">📜 [System]:</span> <span style="color: #3b1d08;">${escapeHtml(text)}</span>`;
+    }
+
+    this.logElem.appendChild(line);
+    this.logElem.scrollTop = this.logElem.scrollHeight;
   }
 }

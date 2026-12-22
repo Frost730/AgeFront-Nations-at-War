@@ -10,7 +10,8 @@ import {
   ResourceType,
   CivName,
   UnitStance,
-  FormationType
+  FormationType,
+  AIDifficulty
 } from './game.js';
 
 export interface LobbyPlayer {
@@ -23,6 +24,8 @@ export interface LobbyPlayer {
   isHost: boolean;
   isReady: boolean;
   isAi: boolean;
+  connected?: boolean;
+  aiDifficulty?: AIDifficulty;
 }
 
 export interface RoomJoinRequest {
@@ -75,7 +78,8 @@ export type CommandPayload =
   | { type: 'SET_RALLY_POINT'; buildingId: string; point: Vector2D; targetEntityId?: string; targetType?: 'ground' | 'resource' | 'building' }
   | { type: 'CANCEL_PRODUCTION'; buildingId: string; queueIndex: number }
   | { type: 'TRANSFER_RESOURCES'; recipientId: string; resource: ResourceType; amount: number }
-  | { type: 'TOGGLE_AUTO_EXPLORE'; unitIds: string[]; enabled?: boolean };
+  | { type: 'TOGGLE_AUTO_EXPLORE'; unitIds: string[]; enabled?: boolean }
+  | { type: 'DELETE_ENTITIES'; entityIds: string[] };
 
 export interface ServerSnapshot {
   tick: number;
@@ -83,7 +87,10 @@ export interface ServerSnapshot {
   buildings: BuildingData[];
   resourceNodes: ResourceNodeData[];
   players: PlayerState[];
-  territoryGrid?: number[]; // Compressed or indexed territory ownership
+  territoryGrid?: number[]; // Full compact territory ownership (resync / initial)
+  territoryDelta?: [number, number, number][]; // Changed [x, y, team] cells
+  clearedWoodTiles?: [number, number][]; // Depleted forest tiles to clear on client
+  isFogFiltered?: boolean;
   events: GameEvent[];
 }
 
@@ -99,42 +106,77 @@ export type GameEvent =
   | { type: 'UNIT_SPAWNED'; unitId: string; unitType: string; ownerId: string; x?: number; y?: number }
   | { type: 'TRADE_COMPLETED'; unitId: string; ownerId: string; goldEarned: number; x: number; y: number };
 
+export interface ChatMessagePayload {
+  id: string;
+  senderId: string;
+  senderName: string;
+  team: number;
+  color: string;
+  channel: 'team' | 'all';
+  text: string;
+  timestamp: number;
+}
+
+export interface GamePingPayload {
+  x: number;
+  y: number;
+  senderId: string;
+  senderName: string;
+  team: number;
+  color: string;
+  timestamp: number;
+}
+
 // Socket.IO event contracts
 export interface ClientToServerEvents {
-  'lobby:join': (data: { name: string; civ?: CivName; team?: number }) => void;
+  'lobby:join': (data: { name: string; civ?: CivName; team?: number; roomCode?: string; reconnectToken?: string }) => void;
   'lobby:updateSettings': (settings: Partial<GameSettings>) => void;
-  'lobby:updatePlayer': (data: { civ?: CivName; team?: number; isReady?: boolean }) => void;
-  'lobby:addAi': (data: { civ: CivName; team: number }) => void;
+  'lobby:updatePlayer': (data: { civ?: CivName; team?: number; color?: string; isReady?: boolean }) => void;
+  'lobby:addAi': (data: { civ: CivName; team: number; difficulty?: AIDifficulty }) => void;
   'lobby:removeAi': (playerId: string) => void;
+  'lobby:kickPlayer': (playerId: string) => void;
   'lobby:startGame': () => void;
+  'lobby:endMatch': () => void;
   'lobby:listRooms': () => void;
-  'lobby:requestJoin': (data: { roomCode?: string; name: string; civ?: CivName; team?: number }) => void;
+  'lobby:requestJoin': (data: { roomCode?: string; name: string; civ?: CivName; team?: number; reconnectToken?: string }) => void;
   'lobby:approveJoin': (data: { requestId: string }) => void;
   'lobby:declineJoin': (data: { requestId: string; reason?: string }) => void;
   'lobby:cancelJoinRequest': (data: { requestId: string }) => void;
   'lobby:setApprovalRequired': (requireApproval: boolean) => void;
   'lobby:setPrivate': (isPrivate: boolean) => void;
   'game:command': (command: CommandPayload) => void;
+  'chat:send': (data: { channel: 'team' | 'all'; text: string }) => void;
+  'game:ping': (data: { x: number; y: number }) => void;
 }
 
 export interface ServerToClientEvents {
   'lobby:state': (state: LobbyState) => void;
-  'lobby:joined': (data: { playerId: string }) => void;
+  'lobby:joined': (data: { playerId: string; reconnectToken?: string; roomCode?: string }) => void;
   'lobby:error': (message: string) => void;
+  'lobby:kicked': (reason: string) => void;
   'lobby:roomList': (rooms: ActiveRoomSummary[]) => void;
   'lobby:joinPending': (data: { requestId: string; message: string; roomCode: string; hostName?: string }) => void;
-  'lobby:joinApproved': (data: { roomCode: string }) => void;
+  'lobby:joinApproved': (data: { roomCode: string; playerId?: string; reconnectToken?: string }) => void;
   'lobby:joinDeclined': (data: { reason: string }) => void;
   'lobby:joinRequested': (request: RoomJoinRequest) => void;
   'game:start': (data: {
     settings: GameSettings;
     players: PlayerState[];
-    mapTiles: { width: number; height: number; tiles: any[] };
+    mapTiles?: { width: number; height: number; tiles: any[] };
+    playerCount?: number;
     resourceNodes: ResourceNodeData[];
     units: UnitData[];
     buildings: BuildingData[];
     yourPlayerId?: string;
+    reconnectToken?: string;
+    isResync?: boolean;
+    territoryGrid?: number[];
+    territoryDelta?: [number, number, number][];
+    clearedWoodTiles?: [number, number][];
   }) => void;
   'game:snapshot': (snapshot: ServerSnapshot) => void;
   'game:error': (message: string) => void;
+  'chat:message': (msg: ChatMessagePayload) => void;
+  'game:ping': (ping: GamePingPayload) => void;
+  'server:notice': (message: string) => void;
 }

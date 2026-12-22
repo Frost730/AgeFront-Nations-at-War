@@ -14,17 +14,26 @@ import {
   AIDifficulty,
   SimulationEngine,
   ActiveRoomSummary,
-  RoomJoinRequest
+  RoomJoinRequest,
+  ChatMessagePayload,
+  GamePingPayload,
+  generateMap
 } from '@agefront/shared';
 
 export interface GameStartData {
   settings: GameSettings;
   players: PlayerState[];
-  mapTiles: { width: number; height: number; tiles: any[] };
+  mapTiles?: { width: number; height: number; tiles: any[] };
+  playerCount?: number;
   resourceNodes: ResourceNodeData[];
   units: UnitData[];
   buildings: BuildingData[];
   yourPlayerId?: string;
+  reconnectToken?: string;
+  isResync?: boolean;
+  territoryGrid?: number[];
+  territoryDelta?: [number, number, number][];
+  clearedWoodTiles?: [number, number][];
 }
 
 export interface SkirmishCommanderConfig {
@@ -37,38 +46,121 @@ export interface SkirmishCommanderConfig {
   difficulty?: AIDifficulty;
 }
 
+const RECONNECT_TOKEN_KEY = 'agefront_reconnect_token';
+const RECONNECT_ADDR_KEY = 'agefront_reconnect_addr';
+
 export class NetworkClient {
   private socket: Socket<ServerToClientEvents, ClientToServerEvents> | null = null;
   public isSinglePlayer: boolean = false;
   private localSim: SimulationEngine | null = null;
   private localTickInterval: any = null;
+  private connectedServerUrl: string = '';
 
   public onLobbyState: ((state: LobbyState) => void) | null = null;
   public onLobbyError: ((msg: string) => void) | null = null;
+  public onKicked: ((reason: string) => void) | null = null;
   public onRoomList: ((rooms: ActiveRoomSummary[]) => void) | null = null;
   public onJoinPending: ((data: { requestId: string; message: string; roomCode: string; hostName?: string }) => void) | null = null;
-  public onJoinApproved: ((data: { roomCode: string }) => void) | null = null;
+  public onJoinApproved: ((data: { roomCode: string; playerId?: string; reconnectToken?: string }) => void) | null = null;
   public onJoinDeclined: ((data: { reason: string }) => void) | null = null;
   public onJoinRequested: ((request: RoomJoinRequest) => void) | null = null;
   public onGameStart: ((data: GameStartData) => void) | null = null;
   public onGameSnapshot: ((snapshot: ServerSnapshot) => void) | null = null;
+  public onGameError: ((msg: string) => void) | null = null;
+  public onChatMessage: ((msg: ChatMessagePayload) => void) | null = null;
+  public onGamePing: ((ping: GamePingPayload) => void) | null = null;
+  public onServerNotice: ((msg: string) => void) | null = null;
+  public onConnectionStatus: ((status: 'connected' | 'connecting' | 'reconnecting' | 'disconnected' | 'error' | 'failed', detail?: string) => void) | null = null;
 
   public myPlayerId: string = '';
   public myTeam: number = 1;
 
+  public getLocalReplayCommands() {
+    return this.localSim?.getReplayCommands() || [];
+  }
+
+  private getSavedReconnectToken(serverUrl: string): string | undefined {
+    try {
+      const savedUrl = sessionStorage.getItem(RECONNECT_ADDR_KEY);
+      const token = sessionStorage.getItem(RECONNECT_TOKEN_KEY);
+      if (token && savedUrl === serverUrl) return token;
+    } catch {
+      // sessionStorage may be blocked in restricted contexts
+    }
+    return undefined;
+  }
+
+  private saveReconnectToken(token?: string): void {
+    if (!token) return;
+    try {
+      sessionStorage.setItem(RECONNECT_TOKEN_KEY, token);
+      sessionStorage.setItem(RECONNECT_ADDR_KEY, this.connectedServerUrl);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  public clearReconnectToken(): void {
+    try {
+      sessionStorage.removeItem(RECONNECT_TOKEN_KEY);
+      sessionStorage.removeItem(RECONNECT_ADDR_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   public connect(serverUrl: string): void {
     if (this.socket) {
+      this.socket.removeAllListeners();
       this.socket.disconnect();
+      this.socket = null;
     }
     this.isSinglePlayer = false;
+    this.connectedServerUrl = serverUrl;
+    this.onConnectionStatus?.('connecting', `Connecting to ${serverUrl}...`);
 
     this.socket = io(serverUrl, {
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000
+      reconnectionAttempts: 8,
+      reconnectionDelay: 1000,
+      timeout: 8000
     });
 
-    this.socket.on('lobby:joined', ({ playerId }) => {
+    this.socket.on('connect', () => {
+      this.onConnectionStatus?.('connected', `Connected to ${serverUrl}`);
+    });
+
+    this.socket.on('connect_error', (err) => {
+      const reason = err?.message || 'Unable to reach host';
+      this.onConnectionStatus?.(
+        'error',
+        `Connection failed (${reason}). Check the host IP/port and ensure Windows Firewall allows this port.`
+      );
+    });
+
+    this.socket.on('disconnect', (reason) => {
+      if (reason === 'io client disconnect') return;
+      this.onConnectionStatus?.('disconnected', `Disconnected (${reason}). Attempting to reconnect...`);
+    });
+
+    this.socket.io.on('reconnect_attempt', (attempt) => {
+      this.onConnectionStatus?.('reconnecting', `Reconnecting (attempt ${attempt})...`);
+    });
+
+    this.socket.io.on('reconnect', () => {
+      this.onConnectionStatus?.('connected', 'Reconnected to server.');
+      const token = this.getSavedReconnectToken(this.connectedServerUrl);
+      if (token) {
+        this.socket?.emit('lobby:join', { name: 'Commander', reconnectToken: token });
+      }
+    });
+
+    this.socket.io.on('reconnect_failed', () => {
+      this.onConnectionStatus?.('failed', 'Lost connection to the host server. Please return to menu or retry.');
+    });
+
+    this.socket.on('lobby:joined', ({ playerId, reconnectToken }) => {
       this.myPlayerId = playerId;
+      this.saveReconnectToken(reconnectToken);
     });
 
     this.socket.on('lobby:state', state => {
@@ -84,6 +176,8 @@ export class NetworkClient {
     });
 
     this.socket.on('lobby:joinApproved', data => {
+      if (data.playerId) this.myPlayerId = data.playerId;
+      this.saveReconnectToken(data.reconnectToken);
       this.onJoinApproved?.(data);
     });
 
@@ -95,15 +189,68 @@ export class NetworkClient {
       this.onJoinRequested?.(request);
     });
 
+    this.socket.on('lobby:kicked', reason => {
+      this.clearReconnectToken();
+      this.onKicked?.(reason);
+    });
+
     this.socket.on('lobby:error', msg => {
       this.onLobbyError?.(msg);
+    });
+
+    this.socket.on('game:error', msg => {
+      this.onGameError?.(msg);
+    });
+
+    this.socket.on('chat:message', msg => {
+      this.onChatMessage?.(msg);
+    });
+
+    this.socket.on('game:ping', ping => {
+      this.onGamePing?.(ping);
+    });
+
+    this.socket.on('server:notice', msg => {
+      this.onServerNotice?.(msg);
     });
 
     this.socket.on('game:start', data => {
       if (data.yourPlayerId) {
         this.myPlayerId = data.yourPlayerId;
       }
-      this.onGameStart?.(data);
+      this.saveReconnectToken(data.reconnectToken);
+
+      // Rebuild deterministic map tiles locally when omitted by bandwidth-saving server payload
+      let resolvedMapTiles = data.mapTiles;
+      if (!resolvedMapTiles) {
+        const playerCount = data.playerCount || data.players.length;
+        const generated = generateMap(data.settings.mapType, data.settings.mapSize, data.settings.seed, playerCount);
+        if (data.clearedWoodTiles && data.clearedWoodTiles.length > 0) {
+          for (const [cx, cy] of data.clearedWoodTiles) {
+            const tile = generated.tiles[cy * generated.width + cx];
+            if (tile && tile.terrain === 'forest') {
+              tile.terrain = data.settings.mapType === 'desert_oasis' ? 'sand' : 'grass';
+              tile.walkable = true;
+            }
+          }
+        }
+        if (data.territoryGrid && data.territoryGrid.length === generated.tiles.length) {
+          for (let i = 0; i < data.territoryGrid.length; i++) {
+            const team = data.territoryGrid[i];
+            if (team > 0) generated.tiles[i].territoryTeam = team;
+          }
+        }
+        resolvedMapTiles = {
+          width: generated.width,
+          height: generated.height,
+          tiles: generated.tiles
+        };
+      }
+
+      this.onGameStart?.({
+        ...data,
+        mapTiles: resolvedMapTiles
+      });
     });
 
     this.socket.on('game:snapshot', snapshot => {
@@ -116,7 +263,8 @@ export class NetworkClient {
   }
 
   public requestJoin(name: string, civ: CivName = 'Veyran Confederacy', team: number = 1, roomCode: string = 'MAIN'): void {
-    this.socket?.emit('lobby:requestJoin', { roomCode, name, civ, team });
+    const reconnectToken = this.getSavedReconnectToken(this.connectedServerUrl);
+    this.socket?.emit('lobby:requestJoin', { roomCode, name, civ, team, reconnectToken });
   }
 
   public approveJoin(requestId: string): void {
@@ -139,28 +287,49 @@ export class NetworkClient {
     this.socket?.emit('lobby:setPrivate', isPrivate);
   }
 
-  public joinLobby(name: string, civ: CivName = 'Veyran Confederacy', team: number = 1): void {
-    this.socket?.emit('lobby:join', { name, civ, team });
+  public joinLobby(name: string, civ: CivName = 'Veyran Confederacy', team: number = 1, roomCode: string = 'MAIN'): void {
+    const reconnectToken = this.getSavedReconnectToken(this.connectedServerUrl);
+    this.socket?.emit('lobby:join', { name, civ, team, roomCode, reconnectToken });
   }
 
   public updateLobbySettings(settings: Partial<GameSettings>): void {
     this.socket?.emit('lobby:updateSettings', settings);
   }
 
-  public updatePlayer(data: { civ?: CivName; team?: number; isReady?: boolean }): void {
+  public updatePlayer(data: { civ?: CivName; team?: number; color?: string; isReady?: boolean }): void {
     this.socket?.emit('lobby:updatePlayer', data);
   }
 
-  public addAi(civ: CivName, team: number): void {
-    this.socket?.emit('lobby:addAi', { civ, team });
+  public addAi(civ: CivName, team: number, difficulty?: AIDifficulty): void {
+    this.socket?.emit('lobby:addAi', { civ, team, difficulty });
   }
 
   public removeAi(aiId: string): void {
     this.socket?.emit('lobby:removeAi', aiId);
   }
 
+  public kickPlayer(playerId: string): void {
+    this.socket?.emit('lobby:kickPlayer', playerId);
+  }
+
+  public endMatch(): void {
+    this.socket?.emit('lobby:endMatch');
+  }
+
   public startGame(): void {
     this.socket?.emit('lobby:startGame');
+  }
+
+  public sendChat(channel: 'team' | 'all', text: string): void {
+    if (!this.isSinglePlayer) {
+      this.socket?.emit('chat:send', { channel, text });
+    }
+  }
+
+  public sendPing(x: number, y: number): void {
+    if (!this.isSinglePlayer) {
+      this.socket?.emit('game:ping', { x, y });
+    }
   }
 
   public sendCommand(cmd: CommandPayload): void {
@@ -180,11 +349,12 @@ export class NetworkClient {
   ): void {
     this.isSinglePlayer = true;
     if (this.socket) {
+      this.socket.removeAllListeners();
       this.socket.disconnect();
       this.socket = null;
     }
 
-    let initialPlayers: { id: string; name: string; team: number; civ: CivName; color: string; isAi: boolean }[] = [];
+    let initialPlayers: { id: string; name: string; team: number; civ: CivName; color: string; isAi: boolean; aiDifficulty?: AIDifficulty }[] = [];
     let settings: GameSettings;
 
     if (Array.isArray(rosterOrName)) {
@@ -214,7 +384,8 @@ export class NetworkClient {
           team: p.team,
           civ: p.civ,
           color,
-          isAi: p.isAi
+          isAi: p.isAi,
+          aiDifficulty: p.difficulty
         };
       });
     } else {
@@ -247,16 +418,9 @@ export class NetworkClient {
 
     this.localSim = new SimulationEngine(settings, initialPlayers);
 
-    // Apply specific AI difficulty if provided in roster
-    if (Array.isArray(rosterOrName)) {
-      rosterOrName.forEach(p => {
-        if (p.isAi && p.difficulty) {
-          const simPlayer = Array.from(this.localSim!.players.values()).find(sp => sp.name === p.name);
-          if (simPlayer) {
-            simPlayer.aiDifficulty = p.difficulty;
-          }
-        }
-      });
+    // Apply population cap override from skirmish setup if chosen
+    if (settings.populationCap && Number.isFinite(settings.populationCap)) {
+      // Keep starting maxPopulation at 25 from TC, cap enforced naturally by max houses
     }
 
     // Trigger onGameStart
@@ -268,9 +432,12 @@ export class NetworkClient {
         height: this.localSim.mapData.height,
         tiles: this.localSim.mapData.tiles
       },
+      playerCount: initialPlayers.length,
       resourceNodes: Array.from(this.localSim.resourceNodes.values()),
       units: Array.from(this.localSim.units.values()),
-      buildings: Array.from(this.localSim.buildings.values())
+      buildings: Array.from(this.localSim.buildings.values()),
+      territoryGrid: this.localSim.getTerritoryTeamGrid(),
+      clearedWoodTiles: []
     });
 
     if (this.localTickInterval) {
@@ -297,21 +464,22 @@ export class NetworkClient {
     }
     this.localSim = null;
     if (this.socket) {
+      this.socket.removeAllListeners();
       this.socket.disconnect();
       this.socket = null;
     }
+    this.myPlayerId = '';
+    this.myTeam = 1;
+    this.isSinglePlayer = false;
+    this.clearReconnectToken();
   }
-  /**
-   * Executes a cheat code strictly in Single Player mode.
-   * Cheats are completely blocked and rejected in LAN multiplayer sessions.
-   */
+
   public executeCheat(cheatText: string): { success: boolean; message: string; effect?: string } {
     if (!this.isSinglePlayer || !this.localSim) {
       return { success: false, message: 'Cheats are only permitted in Single Player skirmishes.' };
     }
     return this.localSim.applyCheat(this.myPlayerId, cheatText);
   }
-
 }
 
 export const networkClient = new NetworkClient();

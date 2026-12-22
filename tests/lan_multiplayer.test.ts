@@ -3,10 +3,7 @@ import { io as ClientSocket, Socket } from 'socket.io-client';
 import http from 'http';
 import express from 'express';
 import { Server } from 'socket.io';
-import {
-  LobbyManager,
-  setupSocketHandler
-} from '../apps/server/src/lobby/lobbyManager.js';
+import { LobbyManager } from '../apps/server/src/lobby/lobbyManager.js';
 import {
   ClientToServerEvents,
   ServerToClientEvents,
@@ -62,11 +59,14 @@ describe('LAN Multiplayer Client-Server Synchronization', () => {
       });
     });
 
-    // 2. Client 2 joins as Peer (Co-op ally on Team 1)
+    // 2. Client 2 joins via Host-approved request flow (BUG-MP-001 & BUG-MP-002)
     client2 = ClientSocket(serverUrl);
     await new Promise<void>((resolve) => {
       client2.on('connect', () => {
-        client2.emit('lobby:join', { name: 'Ally Bob', civ: 'Solari Dominion', team: 1 });
+        client2.emit('lobby:requestJoin', { roomCode: 'MAIN', name: 'Ally Bob', civ: 'Solari Dominion', team: 1 });
+      });
+      client2.once('lobby:joinPending', (pending) => {
+        client1.emit('lobby:approveJoin', { requestId: pending.requestId });
       });
       client2.on('lobby:state', (state) => {
         if (state.players.length === 2) {
@@ -105,8 +105,8 @@ describe('LAN Multiplayer Client-Server Synchronization', () => {
     expect(startData1.yourPlayerId).toBeDefined();
     expect(startData2.yourPlayerId).toBeDefined();
     expect(startData1.yourPlayerId).not.toBe(startData2.yourPlayerId);
-    expect(startData1.players.find(p => p.id === startData1.yourPlayerId)?.name).toBe('Host Alice');
-    expect(startData2.players.find(p => p.id === startData2.yourPlayerId)?.name).toBe('Ally Bob');
+    expect(startData1.players.find((p: any) => p.id === startData1.yourPlayerId)?.name).toBe('Host Alice');
+    expect(startData2.players.find((p: any) => p.id === startData2.yourPlayerId)?.name).toBe('Ally Bob');
 
     // 5. Verify authoritative snapshots arrive at both clients
     const snap1 = await new Promise<ServerSnapshot>((resolve) => {

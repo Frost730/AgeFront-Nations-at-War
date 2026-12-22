@@ -19,6 +19,7 @@ export interface MainMenuCallbacks {
   onRequestJoinLan?: (serverAddress: string, name: string, civ: CivName, roomCode: string) => void;
   onCancelJoinRequest?: (requestId: string) => void;
   onPlayReplay?: (replayData: any) => void;
+  onSettingsChanged?: (prefs: { quality: 'low' | 'medium' | 'high'; shadowsEnabled: boolean; edgePanEnabled: boolean; panSpeed: number }) => void;
 }
 
 export class MainMenuView {
@@ -37,6 +38,8 @@ export class MainMenuView {
   private joinError: string | null = null;
   private joinCommanderName: string = 'Ally Commander';
   private joinCommanderCiv: CivName = 'Veyran Confederacy';
+  private joinServerAddress: string = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  private connectionStatus: { status: string; detail: string } | null = null;
 
   // Skirmish War Room State
   private skirmishRoster: SkirmishCommanderConfig[] = [
@@ -49,15 +52,88 @@ export class MainMenuView {
   private skirmishResources: 'standard' | 'high' | 'deathmatch' = 'standard';
   private skirmishVictory: VictoryConditionType = 'conquest';
   private skirmishAiDifficulty: AIDifficulty = 'standard';
+  private skirmishPopCap: number = 200;
+  private skirmishSharedEco: boolean = false;
+
+  // Persisted UI / graphics / camera preferences
+  private prefQuality: 'low' | 'medium' | 'high' = 'high';
+  private prefShadows: boolean = true;
+  private prefEdgePan: boolean = true;
+  private prefPanSpeed: number = 55;
 
   constructor(container: HTMLElement, callbacks: MainMenuCallbacks) {
     this.callbacks = callbacks;
+    this.loadPreferences();
     this.rootElem = document.createElement('div');
     this.rootElem.className = 'modal-backdrop interactive aoe-wood-backdrop';
     this.rootElem.style.backdropFilter = 'none';
+    this.rootElem.addEventListener('wheel', (e) => e.stopPropagation());
+    this.rootElem.addEventListener('touchmove', (e) => e.stopPropagation());
     container.appendChild(this.rootElem);
 
     this.render();
+  }
+
+  private loadPreferences(): void {
+    try {
+      const q = localStorage.getItem('agefront_gfx_quality');
+      if (q === 'low' || q === 'medium' || q === 'high') this.prefQuality = q;
+      const sh = localStorage.getItem('agefront_gfx_shadows');
+      if (sh !== null) this.prefShadows = sh !== 'false';
+      const ep = localStorage.getItem('agefront_edge_pan');
+      if (ep !== null) this.prefEdgePan = ep !== 'false';
+      const sp = parseFloat(localStorage.getItem('agefront_pan_speed') || '');
+      if (Number.isFinite(sp)) this.prefPanSpeed = Math.max(20, Math.min(120, sp));
+    } catch {}
+  }
+
+  private persistAndEmitPreferences(): void {
+    try {
+      localStorage.setItem('agefront_gfx_quality', this.prefQuality);
+      localStorage.setItem('agefront_gfx_shadows', String(this.prefShadows));
+      localStorage.setItem('agefront_edge_pan', String(this.prefEdgePan));
+      localStorage.setItem('agefront_pan_speed', String(this.prefPanSpeed));
+    } catch {}
+    this.callbacks.onSettingsChanged?.({
+      quality: this.prefQuality,
+      shadowsEnabled: this.prefShadows,
+      edgePanEnabled: this.prefEdgePan,
+      panSpeed: this.prefPanSpeed
+    });
+  }
+
+  public setConnectionStatus(status: string, detail?: string): void {
+    if (status === 'connected' || !detail) {
+      this.connectionStatus = null;
+    } else {
+      this.connectionStatus = { status, detail };
+    }
+    if (this.rootElem.style.display !== 'none' && (this.currentModal === 'none' || this.currentModal === 'join_setup')) {
+      this.render();
+    }
+  }
+
+  private normalizeServerAddress(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { ok: true, url: window.location.origin };
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+      return { ok: false, error: 'Use http:// or https:// followed by the host IP or hostname.' };
+    }
+    const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, error: 'Use http:// or https:// followed by the host IP or hostname.' };
+      }
+      if (!parsed.hostname || /\s/.test(parsed.hostname) || parsed.hostname.includes('://')) {
+        return { ok: false, error: 'Please enter a valid host IP address or URL (e.g. 192.168.1.42:3000).' };
+      }
+      return { ok: true, url: parsed.origin };
+    } catch {
+      return { ok: false, error: 'Invalid server address format. Example: 192.168.1.42:3000' };
+    }
   }
 
   public show(): void {
@@ -100,16 +176,27 @@ export class MainMenuView {
 
   public async refreshRooms(targetAddress?: string): Promise<void> {
     const inputAddr = (this.rootElem.querySelector('#join-address') as HTMLInputElement)?.value;
-    const addr = targetAddress || inputAddr || window.location.origin;
+    const norm = this.normalizeServerAddress(targetAddress || inputAddr || this.joinServerAddress || window.location.origin);
+    if (!norm.ok) {
+      this.joinError = norm.error;
+      this.isSearchingRooms = false;
+      if (this.currentModal === 'join_setup' && !this.pendingRequestId) this.render();
+      return;
+    }
+    const addr = norm.url;
+    this.joinServerAddress = addr;
     this.isSearchingRooms = true;
     try {
       const res = await fetch(`${addr.replace(/\/$/, '')}/api/rooms`);
       if (res.ok) {
         const rooms = await res.json();
         this.discoveredRooms = rooms;
+        this.joinError = null;
+      } else {
+        this.joinError = `Host responded with HTTP ${res.status}.`;
       }
     } catch {
-      // Ignore network fetch errors if host is offline or not yet ready
+      this.joinError = `Could not reach ${addr}. Check IP/port and Windows Firewall rules.`;
     } finally {
       this.isSearchingRooms = false;
       if (this.currentModal === 'join_setup' && !this.pendingRequestId) {
@@ -168,27 +255,34 @@ export class MainMenuView {
         <div class="aoe-corner-rivet" style="bottom: 10px; right: 10px;"></div>
 
         <!-- Age of Empires Masterpiece Franchise Logo -->
-        <div style="display: flex; flex-direction: column; align-items: center;">
+        <div style="display: flex; flex-direction: column; align-items: center; flex-shrink: 0;">
           <div style="
             position: relative;
             max-width: 440px;
             width: 100%;
+            height: 185px;
             border-radius: 6px;
             overflow: hidden;
             border: 2px solid #8c6a34;
             box-shadow: 0 8px 24px rgba(0, 0, 0, 0.75), inset 0 0 20px rgba(0,0,0,0.5);
             margin-bottom: 6px;
             background: #0d0603;
+            flex-shrink: 0;
           ">
             <img src="/logo.jpg" alt="Agefront: Nations at War Logo" style="
               width: 100%;
-              height: auto;
-              max-height: 215px;
+              height: 100%;
               object-fit: cover;
               display: block;
             " />
           </div>
         </div>
+
+        ${this.connectionStatus ? `
+          <div style="background: rgba(185, 28, 28, 0.16); border: 1.5px solid #991b1b; border-radius: 4px; padding: 8px 12px; font-size: 12px; color: #7f1d1d;">
+            ⚠️ ${escapeHtml(this.connectionStatus.detail)}
+          </div>
+        ` : ''}
 
         <!-- Crimson Gold Action Buttons (AoE style) -->
         <div style="display: flex; flex-direction: column; gap: 12px; margin-top: 8px;">
@@ -568,11 +662,7 @@ export class MainMenuView {
 
             <div style="display: grid; grid-template-columns: 110px 1fr; gap: 6px; align-items: center;">
               <span class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03;">Game Mode:</span>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Random Map</option>
-                <option>Deathmatch</option>
-                <option>Empire Wars</option>
-              </select>
+              <span style="font-size: 11px; font-weight: 700; color: #78350f;">Random Map Skirmish</span>
 
               <span class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03;">Location:</span>
               <select id="sp-map-type" class="aoe-select" style="width: 100%;">
@@ -608,11 +698,11 @@ export class MainMenuView {
                 <option value="deathmatch" ${this.skirmishResources === 'deathmatch' ? 'selected' : ''}>Deathmatch Stockpile</option>
               </select>
 
-              <span class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03;">Population:</span>
-              <select class="aoe-select" style="width: 100%;">
-                <option>200</option>
-                <option>300</option>
-                <option>500</option>
+              <span class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03;">Population Cap:</span>
+              <select id="sp-pop-cap" class="aoe-select" style="width: 100%;">
+                <option value="200" ${this.skirmishPopCap === 200 ? 'selected' : ''}>200</option>
+                <option value="300" ${this.skirmishPopCap === 300 ? 'selected' : ''}>300</option>
+                <option value="500" ${this.skirmishPopCap === 500 ? 'selected' : ''}>500</option>
               </select>
 
               <span class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03;">Victory:</span>
@@ -624,23 +714,14 @@ export class MainMenuView {
               </select>
             </div>
 
-            <!-- Team & Advanced Settings (Image 1 style) -->
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border-top: 1.5px solid #b89758; padding-top: 8px; font-size: 11px; color: #451a03;">
-              <div>
-                <strong class="cinzel" style="font-size: 11px;">Team Settings</strong>
-                <div style="margin-top: 4px; display: flex; flex-direction: column; gap: 3px;">
-                  <label><input type="checkbox" checked /> Lock Teams</label>
-                  <label><input type="checkbox" checked /> Team Together</label>
-                  <label><input type="checkbox" checked /> Team Positions</label>
-                </div>
-              </div>
-              <div>
-                <strong class="cinzel" style="font-size: 11px;">Advanced Settings</strong>
-                <div style="margin-top: 4px; display: flex; flex-direction: column; gap: 3px;">
-                  <label><input type="checkbox" checked /> Allow Cheats</label>
-                  <label><input type="checkbox" /> Turbo Mode</label>
-                  <label><input type="checkbox" /> Sudden Death</label>
-                </div>
+            <div style="border-top: 1.5px solid #b89758; padding-top: 8px; font-size: 11px; color: #451a03; display: flex; flex-direction: column; gap: 4px;">
+              <strong class="cinzel" style="font-size: 11px;">Match Rules</strong>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                <input id="sp-shared-eco" type="checkbox" ${this.skirmishSharedEco ? 'checked' : ''} />
+                Shared Team Economy (Allies split gathered resources)
+              </label>
+              <div style="font-size: 10px; color: #785a36;">
+                Single-player skirmishes support console cheats via <strong>Enter</strong> (<code>cheat help</code>).
               </div>
             </div>
           </div>
@@ -772,6 +853,14 @@ export class MainMenuView {
       this.skirmishResources = (e.target as HTMLSelectElement).value as any;
     });
 
+    this.rootElem.querySelector('#sp-pop-cap')?.addEventListener('change', (e) => {
+      this.skirmishPopCap = parseInt((e.target as HTMLSelectElement).value, 10) || 200;
+    });
+
+    this.rootElem.querySelector('#sp-shared-eco')?.addEventListener('change', (e) => {
+      this.skirmishSharedEco = (e.target as HTMLInputElement).checked;
+    });
+
     this.rootElem.querySelector('#sp-victory')?.addEventListener('change', (e) => {
       this.skirmishVictory = (e.target as HTMLSelectElement).value as any;
     });
@@ -799,8 +888,9 @@ export class MainMenuView {
         seed: Math.floor(Math.random() * 100000),
         victoryCondition: this.skirmishVictory,
         startingResources: this.skirmishResources,
-        sharedTeamEconomy: false,
-        aiDifficulty: this.skirmishAiDifficulty || 'standard'
+        sharedTeamEconomy: this.skirmishSharedEco,
+        aiDifficulty: this.skirmishAiDifficulty || 'standard',
+        populationCap: this.skirmishPopCap
       });
     });
   }
@@ -820,9 +910,9 @@ export class MainMenuView {
         <div class="aoe-corner-rivet" style="bottom: 8px; right: 8px;"></div>
 
         <div style="border-bottom: 2px solid #8c6a34; padding-bottom: 8px;">
-          <h2 class="cinzel" style="font-size: 22px; font-weight: 800; color: #451a03; margin: 0;">Host Local LAN Game</h2>
+          <h2 class="cinzel" style="font-size: 22px; font-weight: 800; color: #451a03; margin: 0;">Host LAN Game</h2>
           <div style="font-size: 12px; color: #78350f; font-weight: 600; margin-top: 2px;">
-            Host a match on your local network. Allies can join directly.
+            Host a match on your local network. Allies can join using your host IP and port.
           </div>
         </div>
 
@@ -966,7 +1056,7 @@ export class MainMenuView {
               <div style="font-size: 26px; margin-bottom: 6px;">📡</div>
               <div class="cinzel" style="font-weight: 700; font-size: 13px; color: #451a03;">No Active Rooms Found Yet</div>
               <div style="font-size: 12px; margin-top: 4px;">
-                Make sure your host friend clicked <strong>"Host Local LAN Game"</strong> and opened the War Room.
+                Make sure your host friend clicked <strong>"Host LAN Game"</strong> and opened the War Room, or connect directly by IP below.
               </div>
             </div>
           ` : `
@@ -994,6 +1084,20 @@ export class MainMenuView {
               `).join('')}
             </div>
           `}
+        </div>
+
+        <!-- Direct IP / Server Address Connection -->
+        <div class="aoe-parchment-inner" style="padding: 12px; display: flex; flex-direction: column; gap: 6px;">
+          <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03;">Direct Host IP / Server URL</label>
+          <div style="display: flex; gap: 8px;">
+            <input id="join-address" class="aoe-input" type="text" value="${escapeHtml(this.joinServerAddress)}" placeholder="e.g. http://192.168.1.42:3000" style="flex: 1; height: 32px; font-family: monospace;" />
+            <button id="btn-manual-join" class="aoe-btn-crimson" style="padding: 6px 16px; font-size: 12px; white-space: nowrap;">
+              Connect &amp; Request →
+            </button>
+          </div>
+          <div style="font-size: 10px; color: #785a36;">
+            For private rooms or cross-subnet Wi-Fi/Ethernet play, enter the host's IPv4 address shown in their War Room header.
+          </div>
         </div>
 
         <!-- Footer -->
@@ -1051,13 +1155,31 @@ export class MainMenuView {
       });
     });
 
+    this.rootElem.querySelector('#join-address')?.addEventListener('input', (e) => {
+      this.joinServerAddress = (e.target as HTMLInputElement).value;
+    });
+
     this.rootElem.querySelector('#btn-manual-join')?.addEventListener('click', () => {
-      const addr = (this.rootElem.querySelector('#join-address') as HTMLInputElement).value || window.location.origin;
+      const raw = (this.rootElem.querySelector('#join-address') as HTMLInputElement)?.value || '';
+      const norm = this.normalizeServerAddress(raw);
+      if (!norm.ok) {
+        soundManager.playError();
+        this.joinError = norm.error;
+        this.render();
+        return;
+      }
       const name = sanitizeText(this.joinCommanderName, 20) || 'Ally Commander';
       const civ = this.joinCommanderCiv || 'Veyran Confederacy';
-      this.stopJoinPolling();
-      this.callbacks.onJoinLan(addr, name, civ);
+      this.joinServerAddress = norm.url;
+      this.joinError = null;
       soundManager.playClick();
+      this.setJoinPending('pending', norm.url, 'MAIN');
+      if (this.callbacks.onRequestJoinLan) {
+        this.callbacks.onRequestJoinLan(norm.url, name, civ, 'MAIN');
+      } else {
+        this.stopJoinPolling();
+        this.callbacks.onJoinLan(norm.url, name, civ);
+      }
     });
   }
 
@@ -1094,7 +1216,11 @@ export class MainMenuView {
               <li><strong>Right-Click Friendly Damaged Building:</strong> Workers repair structure integrity.</li>
               <li><strong>WASD / Arrow Keys or Edge Panning:</strong> Move tactical camera.</li>
               <li><strong>Mouse Wheel:</strong> Smooth zoom in and out.</li>
-              <li><strong>Ctrl + 1..9:</strong> Assign control squad. Press number key to recall.</li>
+              <li><strong>. or Z:</strong> Cycle idle citizen worker.</li>
+              <li><strong>V:</strong> Select all combat military units.</li>
+              <li><strong>Ctrl + 1..9:</strong> Assign control squad. Press number key to recall (double-tap to jump camera).</li>
+              <li><strong>Delete:</strong> Disband or demolish selected own entity.</li>
+              <li><strong>F10:</strong> Toggle in-game menu.</li>
               <li><strong>Esc:</strong> Deselect or cancel building placement.</li>
             </ul>
           </div>
@@ -1162,26 +1288,17 @@ export class MainMenuView {
     if (this.currentSettingsTab === 'graphics') {
       contentHtml = `
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-          <!-- Left Panel: Display & Video Mode -->
           <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 12px;">
             <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
-              Display & Resolution
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Display Mode</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Full Screen Borderless</option>
-                <option>Windowed Desktop</option>
-              </select>
+              Display &amp; Rendering
             </div>
 
             <div>
               <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Visual Quality Preset</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Ultra (PBR Shading & PCF Soft Shadows)</option>
-                <option>High (60 FPS Performance)</option>
-                <option>Classic RTS (Low Poly Fidelity)</option>
+              <select id="select-gfx-quality" class="aoe-select" style="width: 100%;">
+                <option value="high" ${this.prefQuality === 'high' ? 'selected' : ''}>High (Full Shadows &amp; Detail)</option>
+                <option value="medium" ${this.prefQuality === 'medium' ? 'selected' : ''}>Medium (Balanced Performance)</option>
+                <option value="low" ${this.prefQuality === 'low' ? 'selected' : ''}>Low (Shadows Off, Max FPS)</option>
               </select>
             </div>
 
@@ -1192,45 +1309,31 @@ export class MainMenuView {
             </div>
 
             <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 4px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Anti-Aliasing (FXAA 4x)</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Cascaded Dynamic Sun Shadows</label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                <input id="check-gfx-shadows" type="checkbox" ${this.prefShadows ? 'checked' : ''} />
+                Dynamic Directional Sun Shadows
+              </label>
             </div>
           </div>
 
-          <!-- Right Panel: Water & Terrain -->
-          <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 12px;">
+          <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 10px;">
             <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
-              Terrain & Water Shaders
+              Hardware Notes
             </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Water Rendering Style</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>3D Deep Water & Shore Foam Wave</option>
-                <option>Classic Flat Cerulean Surface</option>
-              </select>
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Foliage Sway & Wind</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Realistic Ambient Wind Waves</option>
-                <option>Static Forest Canopy</option>
-              </select>
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 10px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Smooth Elevation Contours</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Construction Scaffolding Dust</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Explosive Cannon & Siege Smoke</label>
-            </div>
+            <p style="font-size: 11px; color: #5c3a1e; line-height: 1.5; margin: 0;">
+              Changes apply immediately and are saved locally in your browser. Choose <strong>Medium</strong> or <strong>Low</strong> on integrated GPUs or large 400×400 maps to maximize frame rate.
+            </p>
+            <p style="font-size: 10.5px; color: #785a36; line-height: 1.4; margin: 0;">
+              Terrain shaders, water reflections, and shadow frustum texel-snapping automatically adapt to the active map biome.
+            </p>
           </div>
         </div>
       `;
     } else if (this.currentSettingsTab === 'audio') {
+      const sfxPct = Math.round(soundManager.getSfxVolume() * 100);
+      const musicPct = Math.round(soundManager.getMusicVolume() * 100);
       contentHtml = `
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-          <!-- Left Panel: Volume Mixers -->
           <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 14px;">
             <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
               Volume Master Levels
@@ -1238,34 +1341,33 @@ export class MainMenuView {
 
             <div>
               <div class="cinzel" style="display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; color: #451a03; margin-bottom: 4px;">
-                <span>Sound Effects (AoE Acoustics)</span>
-                <span id="sfx-val" style="color: #991b1b; font-weight: 800;">50%</span>
+                <span>Sound Effects</span>
+                <span id="sfx-val" style="color: #991b1b; font-weight: 800;">${sfxPct}%</span>
               </div>
-              <input id="slider-sfx" type="range" min="0" max="100" value="50" style="width: 100%; accent-color: #991b1b; cursor: pointer;" />
+              <input id="slider-sfx" type="range" min="0" max="100" value="${sfxPct}" style="width: 100%; accent-color: #991b1b; cursor: pointer;" />
             </div>
 
             <div>
               <div class="cinzel" style="display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; color: #451a03; margin-bottom: 4px;">
-                <span>Imperial Symphony & Music</span>
-                <span id="music-val" style="color: #991b1b; font-weight: 800;">30%</span>
+                <span>Ambient Music</span>
+                <span id="music-val" style="color: #991b1b; font-weight: 800;">${musicPct}%</span>
               </div>
-              <input id="slider-music" type="range" min="0" max="100" value="30" style="width: 100%; accent-color: #991b1b; cursor: pointer;" />
+              <input id="slider-music" type="range" min="0" max="100" value="${musicPct}" style="width: 100%; accent-color: #991b1b; cursor: pointer;" />
             </div>
 
             <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 6px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Play Tactical Combat Horns</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Civilization Vocal Order Acknowledgement</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Nature & Wilderness Ambient Birds</label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input id="check-audio-horns" type="checkbox" ${soundManager.areHornsEnabled() ? 'checked' : ''} /> Play Selection Brass Horns</label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input id="check-audio-vocals" type="checkbox" ${soundManager.areVocalsEnabled() ? 'checked' : ''} /> Unit Vocal Order Responses</label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input id="check-audio-ambient" type="checkbox" ${soundManager.isAmbientEnabled() ? 'checked' : ''} /> Ambient Background Music Loop</label>
             </div>
           </div>
 
-          <!-- Right Panel: Audio Acoustic Previews -->
           <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 10px;">
             <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
               Acoustic Sound Previews
             </div>
             <div style="font-size: 11px; color: #78350f; font-family: 'Cinzel', serif; margin-bottom: 4px;">
-              Test authentic Age of Empires synthesizers:
+              Preview Web Audio synthesizers:
             </div>
 
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
@@ -1283,77 +1385,40 @@ export class MainMenuView {
               </button>
             </div>
 
-            <div style="font-size: 10px; color: #573010; font-family: 'Cinzel', serif; margin-top: 8px; line-height: 1.4;">
-              Synthesizes real wood-block transients, resonant metallic parries, and majestic dual-tone brass flourishes via Web Audio.
+            <div style="font-size: 10px; color: #573010; margin-top: 8px; line-height: 1.4;">
+              Audio is synthesized procedurally offline using the browser Web Audio API — no external downloads required.
             </div>
           </div>
         </div>
       `;
     } else if (this.currentSettingsTab === 'game') {
       contentHtml = `
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-          <!-- Left Panel: Tactical & Controls -->
-          <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 12px;">
-            <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
-              Tactics & Automation
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Game Simulation Speed</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Normal (1.0x Standard RTS)</option>
-                <option>Fast (1.5x Rapid Campaign)</option>
-                <option>Epic (2.0x Blitzkrieg)</option>
-              </select>
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Right-Click Combat Target Priority</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Threat First (Soldiers > Siege > Forts)</option>
-                <option>Standard (Target Clicked Object)</option>
-              </select>
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 4px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Auto-Assign Idle Builders to Foundations</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Workers Auto-Gather Nearby After Dropoff</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Industrial Age Instant Troop Spawns</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Idle Citizen Audio Chime Notification</label>
-            </div>
+        <div class="aoe-parchment-inner" style="padding: 16px; display: flex; flex-direction: column; gap: 14px;">
+          <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
+            Camera &amp; Controls
           </div>
 
-          <!-- Right Panel: Camera & Navigation -->
-          <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 12px;">
-            <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
-              Camera Navigation
+          <div>
+            <div class="cinzel" style="display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; color: #451a03; margin-bottom: 4px;">
+              <span>Camera Scroll Speed</span>
+              <span id="pan-speed-val" style="color: #991b1b; font-weight: 800;">${Math.round(this.prefPanSpeed)}</span>
             </div>
+            <input id="slider-pan-speed" type="range" min="20" max="120" value="${Math.round(this.prefPanSpeed)}" style="width: 100%; accent-color: #991b1b; cursor: pointer;" />
+          </div>
 
-            <div>
-              <div class="cinzel" style="display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; color: #451a03; margin-bottom: 4px;">
-                <span>Camera Scroll Speed</span>
-                <span style="color: #991b1b; font-weight: 800;">1.5x</span>
-              </div>
-              <input type="range" min="10" max="30" value="15" style="width: 100%; accent-color: #991b1b; cursor: pointer;" />
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 8px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Screen Edge Panning with Mouse</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Isometric Camera Pan Smoothing & Inertia</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Double-Click Group Selection</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Smart Formation Drag Line</label>
-            </div>
+          <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03;">
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+              <input id="check-edge-pan" type="checkbox" ${this.prefEdgePan ? 'checked' : ''} />
+              Screen Edge Panning with Mouse
+            </label>
           </div>
         </div>
       `;
     } else if (this.currentSettingsTab === 'hotkeys') {
       contentHtml = `
         <div class="aoe-parchment-inner" style="padding: 14px; max-height: 280px; overflow-y: auto;">
-          <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;">
-            <span>Keyboard Shortcuts & Command Matrix</span>
-            <button id="btn-reset-hotkeys" class="aoe-btn-crimson" style="padding: 4px 10px; font-size: 10px;">
-              Reset Hotkeys to Default
-            </button>
+          <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px; margin-bottom: 10px;">
+            Active Keyboard Shortcuts (Fixed Bindings)
           </div>
 
           <table style="width: 100%; border-collapse: collapse; font-size: 11px; color: #2b1809;">
@@ -1366,34 +1431,34 @@ export class MainMenuView {
             </thead>
             <tbody>
               <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Command Console / Cheat Code</td>
+                <td style="padding: 5px 8px; font-weight: 600;">Chat / Single-Player Console</td>
                 <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Enter</kbd></td>
                 <td style="padding: 5px 8px; color: #785a36;">—</td>
               </tr>
               <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Select All Idle Citizens</td>
+                <td style="padding: 5px 8px; font-weight: 600;">Cycle Idle Citizen</td>
                 <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">.</kbd></td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Z</kbd></td>
+              </tr>
+              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
+                <td style="padding: 5px 8px; font-weight: 600;">Select All Combat Units</td>
                 <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">V</kbd></td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Focus Town Center Capital</td>
-                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">H</kbd></td>
-                <td style="padding: 5px 8px; color: #785a36;">Space</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Barracks Recruitment Queue</td>
-                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Q, W, E, R, T</kbd></td>
-                <td style="padding: 5px 8px; color: #785a36;">Grid</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Attack Move</td>
-                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">A</kbd></td>
-                <td style="padding: 5px 8px; color: #785a36;">Right Click</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Stop / Hold Position</td>
-                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">S</kbd></td>
                 <td style="padding: 5px 8px; color: #785a36;">—</td>
+              </tr>
+              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
+                <td style="padding: 5px 8px; font-weight: 600;">Open Tech Tree Codex</td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">T</kbd></td>
+                <td style="padding: 5px 8px; color: #785a36;">—</td>
+              </tr>
+              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
+                <td style="padding: 5px 8px; font-weight: 600;">Camera Pan</td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">WASD</kbd></td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Arrows</kbd></td>
+              </tr>
+              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
+                <td style="padding: 5px 8px; font-weight: 600;">Building / Training Grid</td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Q, E, R, T, Y, F...</kbd></td>
+                <td style="padding: 5px 8px; color: #785a36;">Action Card</td>
               </tr>
               <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
                 <td style="padding: 5px 8px; font-weight: 600;">Assign Control Group</td>
@@ -1401,14 +1466,19 @@ export class MainMenuView {
                 <td style="padding: 5px 8px; color: #785a36;">—</td>
               </tr>
               <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
-                <td style="padding: 5px 8px; font-weight: 600;">Recall Control Group</td>
+                <td style="padding: 5px 8px; font-weight: 600;">Recall / Jump Control Group</td>
                 <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">1..9</kbd></td>
-                <td style="padding: 5px 8px; color: #785a36;">Double-tap</td>
+                <td style="padding: 5px 8px; color: #785a36;">Double-tap jumps</td>
+              </tr>
+              <tr style="border-bottom: 1px solid rgba(140, 106, 52, 0.25);">
+                <td style="padding: 5px 8px; font-weight: 600;">Disband / Demolish Selected</td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Delete</kbd></td>
+                <td style="padding: 5px 8px; color: #785a36;">—</td>
               </tr>
               <tr>
-                <td style="padding: 5px 8px; font-weight: 600;">Deselect / Pause Game</td>
+                <td style="padding: 5px 8px; font-weight: 600;">Deselect / In-Game Menu</td>
                 <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">Escape</kbd></td>
-                <td style="padding: 5px 8px; color: #785a36;">F10</td>
+                <td style="padding: 5px 8px;"><kbd style="background: #2b1809; color: #fef08a; padding: 2px 6px; border-radius: 3px; font-size: 10px;">F10</kbd></td>
               </tr>
             </tbody>
           </table>
@@ -1416,55 +1486,13 @@ export class MainMenuView {
       `;
     } else if (this.currentSettingsTab === 'interface') {
       contentHtml = `
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-          <!-- Left Panel: HUD Styling -->
-          <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 12px;">
-            <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
-              Interface Theme & Style
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Console HUD Framework</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Age of Empires III Definitive Wood & Parchment</option>
-                <option>Imperial Gilded Bronze</option>
-              </select>
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Unit Overhead Status</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Always Show Unit Health & Morale</option>
-                <option>Show On Damage Or Selection</option>
-              </select>
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 6px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Show Tactical Damage Numbers</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Resource Production Rates (+X/min)</label>
-            </div>
+        <div class="aoe-parchment-inner" style="padding: 16px; display: flex; flex-direction: column; gap: 10px; font-size: 11.5px; color: #451a03;">
+          <div class="cinzel" style="font-weight: 800; font-size: 12px; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
+            Active Interface Layout
           </div>
-
-          <!-- Right Panel: Minimap & Fog -->
-          <div class="aoe-parchment-inner" style="padding: 14px; display: flex; flex-direction: column; gap: 12px;">
-            <div class="cinzel" style="font-weight: 800; font-size: 12px; color: #451a03; border-bottom: 1.5px solid #a38249; padding-bottom: 4px;">
-              Minimap & Radar
-            </div>
-
-            <div>
-              <label class="cinzel" style="font-size: 11px; font-weight: 700; color: #451a03; display: block; margin-bottom: 4px;">Minimap Display Size</label>
-              <select class="aoe-select" style="width: 100%;">
-                <option>Standard Historical Radar (210px)</option>
-                <option>Expanded Command Radar (260px)</option>
-              </select>
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #451a03; margin-top: 8px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> High Contrast Military Radar Dots</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Show Camera Frustum Trapezoid</label>
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"><input type="checkbox" checked /> Display Imperial Match Clock</label>
-            </div>
-          </div>
+          <p style="margin: 0; line-height: 1.5;">
+            Uses the built-in wood-and-parchment RTS HUD with a 190px circular radar minimap, team-colored fog of war overlays, live scoreboard, and system fallback fonts for full offline LAN compatibility.
+          </p>
         </div>
       `;
     }
@@ -1534,9 +1562,27 @@ export class MainMenuView {
       });
     });
 
+    // Graphics tab listeners
+    const gfxSelect = this.rootElem.querySelector('#select-gfx-quality') as HTMLSelectElement | null;
+    gfxSelect?.addEventListener('change', () => {
+      const q = gfxSelect.value as 'low' | 'medium' | 'high';
+      this.prefQuality = q;
+      if (q === 'low') this.prefShadows = false;
+      this.persistAndEmitPreferences();
+      const shadowCheck = this.rootElem.querySelector('#check-gfx-shadows') as HTMLInputElement | null;
+      if (shadowCheck && q === 'low') shadowCheck.checked = false;
+      soundManager.playClick();
+    });
+
+    this.rootElem.querySelector('#check-gfx-shadows')?.addEventListener('change', (e) => {
+      this.prefShadows = (e.target as HTMLInputElement).checked;
+      this.persistAndEmitPreferences();
+      soundManager.playClick();
+    });
+
     // Audio Tab listeners (if present)
-    const sliderSfx = this.rootElem.querySelector('#slider-sfx') as HTMLInputElement;
-    const sliderMusic = this.rootElem.querySelector('#slider-music') as HTMLInputElement;
+    const sliderSfx = this.rootElem.querySelector('#slider-sfx') as HTMLInputElement | null;
+    const sliderMusic = this.rootElem.querySelector('#slider-music') as HTMLInputElement | null;
 
     sliderSfx?.addEventListener('input', () => {
       const val = parseInt(sliderSfx.value, 10);
@@ -1552,9 +1598,40 @@ export class MainMenuView {
       soundManager.setMusicVolume(val / 100);
     });
 
+    this.rootElem.querySelector('#check-audio-horns')?.addEventListener('change', (e) => {
+      soundManager.setHornsEnabled((e.target as HTMLInputElement).checked);
+      soundManager.playClick();
+    });
+
+    this.rootElem.querySelector('#check-audio-vocals')?.addEventListener('change', (e) => {
+      soundManager.setVocalsEnabled((e.target as HTMLInputElement).checked);
+      soundManager.playClick();
+    });
+
+    this.rootElem.querySelector('#check-audio-ambient')?.addEventListener('change', (e) => {
+      soundManager.setAmbientEnabled((e.target as HTMLInputElement).checked);
+      soundManager.playClick();
+    });
+
+    // Game tab listeners
+    const sliderPanSpeed = this.rootElem.querySelector('#slider-pan-speed') as HTMLInputElement | null;
+    sliderPanSpeed?.addEventListener('input', () => {
+      const val = parseInt(sliderPanSpeed.value, 10);
+      const valElem = this.rootElem.querySelector('#pan-speed-val');
+      if (valElem) valElem.textContent = `${val}`;
+      this.prefPanSpeed = val;
+      this.persistAndEmitPreferences();
+    });
+
+    this.rootElem.querySelector('#check-edge-pan')?.addEventListener('change', (e) => {
+      this.prefEdgePan = (e.target as HTMLInputElement).checked;
+      this.persistAndEmitPreferences();
+      soundManager.playClick();
+    });
+
     // Sound preview buttons
     this.rootElem.querySelector('#btn-test-horn')?.addEventListener('click', () => {
-      soundManager.playSelect();
+      soundManager.playSelect(undefined, true);
     });
     this.rootElem.querySelector('#btn-test-sword')?.addEventListener('click', () => {
       soundManager.playAttack();
@@ -1564,18 +1641,6 @@ export class MainMenuView {
     });
     this.rootElem.querySelector('#btn-test-ageup')?.addEventListener('click', () => {
       soundManager.playAgeUp();
-    });
-
-    // Hotkey Reset listener
-    this.rootElem.querySelector('#btn-reset-hotkeys')?.addEventListener('click', () => {
-      soundManager.playOrder();
-      const btn = this.rootElem.querySelector('#btn-reset-hotkeys') as HTMLButtonElement;
-      if (btn) {
-        btn.textContent = '✓ Defaults Restored';
-        setTimeout(() => {
-          if (btn) btn.textContent = 'Reset Hotkeys to Default';
-        }, 1500);
-      }
     });
 
     // Fullscreen toggle button
@@ -1591,6 +1656,7 @@ export class MainMenuView {
     // Bottom action buttons
     this.rootElem.querySelector('#btn-confirm-settings')?.addEventListener('click', () => {
       soundManager.playSelect();
+      this.persistAndEmitPreferences();
       this.currentModal = 'none';
       this.render();
     });
@@ -1605,6 +1671,14 @@ export class MainMenuView {
       soundManager.playClick();
       soundManager.setSfxVolume(0.5);
       soundManager.setMusicVolume(0.3);
+      soundManager.setHornsEnabled(true);
+      soundManager.setVocalsEnabled(true);
+      soundManager.setAmbientEnabled(true);
+      this.prefQuality = 'high';
+      this.prefShadows = true;
+      this.prefEdgePan = true;
+      this.prefPanSpeed = 55;
+      this.persistAndEmitPreferences();
       this.renderSettings();
     });
   }

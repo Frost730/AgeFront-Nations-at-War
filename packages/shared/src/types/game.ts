@@ -156,6 +156,7 @@ export interface PlayerState {
   researchedTechs: string[];
   isDefeated: boolean;
   isVictorious: boolean;
+  isRedacted?: boolean;
   stats: PlayerStats;
 }
 
@@ -175,4 +176,5 @@ export interface GameSettings {
   startingResources: 'standard' | 'high' | 'deathmatch';
   sharedTeamEconomy: boolean;
   aiDifficulty: AIDifficulty;
+  populationCap?: number;
 }

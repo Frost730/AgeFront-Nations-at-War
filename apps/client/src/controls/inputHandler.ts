@@ -37,12 +37,19 @@ export class InputHandler {
   private selectionBoxElem: HTMLElement;
 
   private placementBuildingType: BuildingType | null = null;
+  private lastGroupTapKey: number = 0;
+  private lastGroupTapTime: number = 0;
+
   public onPlacementChanged?: (type: BuildingType | null) => void;
   public onPlacementError?: (msg: string) => void;
   public onResourceHover?: (screenX: number, screenY: number, node: ResourceNodeData) => void;
   public onResourceHoverEnd?: () => void;
   public onResourceSelect?: (node: ResourceNodeData) => void;
   public onRallyPointSet?: (bldg: BuildingData, point: Vector2D, desc: string) => void;
+  public onCycleIdleWorker?: () => void;
+  public onSelectAllMilitary?: () => void;
+  public onTogglePause?: () => void;
+  public onDeleteSelected?: () => void;
 
   private myPlayerId: string = '';
   private myTeam: number = 1;
@@ -65,6 +72,17 @@ export class InputHandler {
 
     this.setupMouseEvents();
     this.setupKeyboardEvents();
+  }
+
+  private isModalOpen(): boolean {
+    if (typeof document === 'undefined') return false;
+    const modals = document.querySelectorAll('.modal-backdrop');
+    for (let i = 0; i < modals.length; i++) {
+      const el = modals[i] as HTMLElement;
+      const display = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el).display : el.style.display;
+      if (display && display !== 'none') return true;
+    }
+    return false;
   }
 
   public setPlayerInfo(myPlayerId: string, myTeam: number): void {
@@ -98,7 +116,6 @@ export class InputHandler {
     const isWallOrGate = type === 'wall' || type === 'gate';
     const minGap = 1;
 
-    // Check map tiles: Cannot construct on restricted mountain tops, water, or impassable cliffs
     if (this.mapTiles) {
       for (let dx = 0; dx < def.width; dx++) {
         for (let dy = 0; dy < def.height; dy++) {
@@ -112,7 +129,6 @@ export class InputHandler {
         }
       }
 
-      // Non-wall buildings must be situated in the open, away from mountain cliffs and water edges
       if (!isWallOrGate) {
         for (let dx = -minGap; dx < def.width + minGap; dx++) {
           for (let dy = -minGap; dy < def.height + minGap; dy++) {
@@ -129,11 +145,9 @@ export class InputHandler {
       }
     }
 
-    // Clearance gap check against existing buildings (minimum 1 tile clearance gap)
     for (const b of this.activeBuildingsForSelection) {
       const otherIsWallOrGate = b.type === 'wall' || b.type === 'gate';
       if (isWallOrGate && otherIsWallOrGate) {
-        // Walls & gates can connect seamlessly to each other (gap = 0 allowed)
         if (
           px < b.x + b.width &&
           px + def.width > b.x &&
@@ -143,7 +157,6 @@ export class InputHandler {
           return false;
         }
       } else {
-        // Mandatory 1-tile clearance gap between buildings so units never get trapped
         if (
           px < b.x + b.width + minGap &&
           px + def.width + minGap > b.x &&
@@ -155,7 +168,6 @@ export class InputHandler {
       }
     }
 
-    // Collide with resource nodes
     for (const r of this.activeResourcesForSelection) {
       if (r.amount > 0) {
         if (
@@ -180,7 +192,6 @@ export class InputHandler {
     const isWallOrGate = type === 'wall' || type === 'gate';
     const minGap = 1;
 
-    // Check building clearance proximity
     for (const b of this.activeBuildingsForSelection) {
       const otherIsWallOrGate = b.type === 'wall' || b.type === 'gate';
       if (isWallOrGate && otherIsWallOrGate) {
@@ -204,14 +215,12 @@ export class InputHandler {
       }
     }
 
-    // Check resource overlap
     for (const r of this.activeResourcesForSelection) {
       if (r.amount > 0 && px <= r.x && r.x < px + def.width && py <= r.y && r.y < py + def.height) {
         return '⚠️ Natural Obstruction: Cannot construct over natural resource deposits!';
       }
     }
 
-    // Check terrain
     if (this.mapTiles) {
       for (let dx = 0; dx < def.width; dx++) {
         for (let dy = 0; dy < def.height; dy++) {
@@ -246,8 +255,9 @@ export class InputHandler {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
     this.canvas.addEventListener('mousedown', (e) => {
+      if (this.isModalOpen()) return;
+
       if (e.button === 0) {
-        // Left Click
         if (this.placementBuildingType) {
           const groundPos = this.renderer.raycastGround(e.clientX, e.clientY);
           if (groundPos) {
@@ -267,7 +277,6 @@ export class InputHandler {
           return;
         }
 
-        // Start marquee drag
         this.isLeftDragging = true;
         this.dragStartX = e.clientX;
         this.dragStartY = e.clientY;
@@ -277,7 +286,6 @@ export class InputHandler {
         this.selectionBoxElem.style.height = '0px';
         this.selectionBoxElem.style.display = 'block';
       } else if (e.button === 2) {
-        // Right Click: Order or Cancel Placement
         if (this.placementBuildingType) {
           this.cancelPlacement();
           return;
@@ -288,6 +296,11 @@ export class InputHandler {
     });
 
     window.addEventListener('mousemove', (e) => {
+      if (this.isModalOpen()) {
+        this.onResourceHoverEnd?.();
+        return;
+      }
+
       if (this.placementBuildingType) {
         const groundPos = this.renderer.raycastGround(e.clientX, e.clientY);
         if (groundPos) {
@@ -312,7 +325,6 @@ export class InputHandler {
         this.selectionBoxElem.style.height = `${height}px`;
         this.onResourceHoverEnd?.();
       } else if (!this.placementBuildingType) {
-        // Resource Hover Detection
         const hit = this.renderer.raycastInteractive(e.clientX, e.clientY);
         let hoveredNode: ResourceNodeData | undefined;
 
@@ -350,6 +362,8 @@ export class InputHandler {
         this.isLeftDragging = false;
         this.selectionBoxElem.style.display = 'none';
 
+        if (this.isModalOpen()) return;
+
         const dragDistance = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
         if (dragDistance > 6) {
           this.executeBoxSelection(this.dragStartX, this.dragStartY, e.clientX, e.clientY);
@@ -363,7 +377,15 @@ export class InputHandler {
   private setupKeyboardEvents(): void {
     window.addEventListener('keydown', (e) => {
       const activeTag = (document.activeElement?.tagName || '').toLowerCase();
-      if (activeTag === 'input' || activeTag === 'textarea') return;
+      if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
+
+      if (e.key === 'F10') {
+        e.preventDefault();
+        this.onTogglePause?.();
+        return;
+      }
+
+      if (this.isModalOpen()) return;
 
       if (e.key === 'Escape') {
         if (this.placementBuildingType) {
@@ -374,11 +396,50 @@ export class InputHandler {
         return;
       }
 
+      if (e.key === 'Delete') {
+        this.onDeleteSelected?.();
+        return;
+      }
+
+      // Quick RTS selection hotkeys (only when no modifiers)
+      if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (e.key === '.' || e.key === 'z' || e.key === 'Z') {
+          this.onCycleIdleWorker?.();
+          return;
+        }
+        if (e.key === 'v' || e.key === 'V') {
+          this.onSelectAllMilitary?.();
+          return;
+        }
+      }
+
       // Control groups (1-9)
       const num = parseInt(e.key, 10);
-      if (!isNaN(num) && num >= 1 && num <= 9) {
+      if (!isNaN(num) && num >= 1 && num <= 9 && !e.altKey && !e.metaKey) {
         if (e.ctrlKey) {
+          e.preventDefault();
           this.selection.assignControlGroup(num);
+        } else {
+          const aliveIds = this.selection.recallControlGroup(num, this.activeUnitsForSelection);
+          const now = performance.now();
+          if (aliveIds.length > 0 && this.lastGroupTapKey === num && now - this.lastGroupTapTime < 450) {
+            let sx = 0;
+            let sy = 0;
+            let count = 0;
+            for (const id of aliveIds) {
+              const u = this.activeUnitsForSelection.find(unit => unit.id === id);
+              if (u) {
+                sx += u.x;
+                sy += u.y;
+                count++;
+              }
+            }
+            if (count > 0) {
+              this.renderer.cameraController.jumpTo(sx / count, sy / count);
+            }
+          }
+          this.lastGroupTapKey = num;
+          this.lastGroupTapTime = now;
         }
       }
     });
@@ -390,6 +451,7 @@ export class InputHandler {
     const minY = Math.min(startY, endY);
     const maxY = Math.max(startY, endY);
 
+    const rect = this.canvas.getBoundingClientRect();
     const selected: string[] = [];
     const tempVec = new THREE.Vector3();
 
@@ -399,8 +461,8 @@ export class InputHandler {
       tempVec.set(u.x, 0, u.y);
       tempVec.project(this.renderer.camera);
 
-      const screenX = ((tempVec.x + 1) * window.innerWidth) / 2;
-      const screenY = ((-tempVec.y + 1) * window.innerHeight) / 2;
+      const screenX = rect.left + ((tempVec.x + 1) * rect.width) / 2;
+      const screenY = rect.top + ((-tempVec.y + 1) * rect.height) / 2;
 
       if (screenX >= minX && screenX <= maxX && screenY >= minY && screenY <= maxY) {
         selected.push(u.id);
@@ -414,18 +476,20 @@ export class InputHandler {
     }
   }
 
-  // Exact 3D mesh raycasting + footprint fallback
   private executeSingleClickSelection(screenX: number, screenY: number, isShift: boolean): void {
     // 1. Precise 3D Mesh Raycasting
     const hit = this.renderer.raycastInteractive(screenX, screenY);
     if (hit) {
       if (hit.type === 'unit') {
-        if (isShift) {
-          this.selection.toggle(hit.id, 'unit');
-        } else {
-          this.selection.selectSingle(hit.id, 'unit');
+        const hitUnit = this.activeUnitsForSelection.find(u => u.id === hit.id);
+        if (hitUnit && hitUnit.state !== 'dead') {
+          if (isShift && hitUnit.ownerId === this.myPlayerId) {
+            this.selection.toggle(hit.id, 'unit');
+          } else {
+            this.selection.selectSingle(hit.id, 'unit');
+          }
+          return;
         }
-        return;
       } else if (hit.type === 'building') {
         this.selection.selectSingle(hit.id, 'building');
         return;
@@ -444,18 +508,31 @@ export class InputHandler {
     const ground = this.renderer.raycastGround(screenX, screenY);
     if (!ground) return;
 
-    // Check closest unit nearby
+    // Prefer own closest unit before enemy/ally units
+    let bestOwn: { unit: UnitData; dist: number } | null = null;
+    let bestOther: { unit: UnitData; dist: number } | null = null;
     for (const u of this.activeUnitsForSelection) {
       if (u.state === 'dead') continue;
       const d = Math.hypot(u.x - ground.x, u.y - ground.z);
       if (d <= 1.5) {
-        if (isShift) this.selection.toggle(u.id, 'unit');
-        else this.selection.selectSingle(u.id, 'unit');
-        return;
+        if (u.ownerId === this.myPlayerId) {
+          if (!bestOwn || d < bestOwn.dist) bestOwn = { unit: u, dist: d };
+        } else if (!bestOther || d < bestOther.dist) {
+          bestOther = { unit: u, dist: d };
+        }
       }
     }
+    const picked = bestOwn?.unit || bestOther?.unit;
+    if (picked) {
+      if (isShift && picked.ownerId === this.myPlayerId) {
+        this.selection.toggle(picked.id, 'unit');
+      } else {
+        this.selection.selectSingle(picked.id, 'unit');
+      }
+      return;
+    }
 
-    // Check if clicked inside any building footprint (width x height)
+    // Check if clicked inside any building footprint
     for (const b of this.activeBuildingsForSelection) {
       const margin = 0.4;
       if (
@@ -482,7 +559,6 @@ export class InputHandler {
       }
     }
 
-    // Clicked empty ground -> clear selection
     if (!isShift) {
       this.selection.clear();
     }
@@ -491,13 +567,12 @@ export class InputHandler {
   private handleRightClickOrder(screenX: number, screenY: number): void {
     if (this.selection.selectedIds.size === 0) return;
 
-    // A. Building Selected -> Set Production Rally Point / Checkpoint!
+    // A. Building Selected -> Set Production Rally Point
     if (this.selection.selectedType === 'building') {
       const bldgId = Array.from(this.selection.selectedIds)[0];
       const bldg = this.activeBuildingsForSelection.find(b => b.id === bldgId);
       if (!bldg || bldg.ownerId !== this.myPlayerId) return;
 
-      // 1. Raycast interactive entities
       const hit = this.renderer.raycastInteractive(screenX, screenY);
       if (hit) {
         if (hit.type === 'resource') {
@@ -525,10 +600,8 @@ export class InputHandler {
         }
       }
 
-      // 2. Ground position
       const ground = this.renderer.raycastGround(screenX, screenY);
       if (ground) {
-        // Check if near resource
         for (const res of this.activeResourcesForSelection) {
           if (res.amount > 0 && Math.hypot(res.x + 0.5 - ground.x, res.y + 0.5 - ground.z) <= 1.8) {
             const pt = { x: res.x + 0.5, y: res.y + 0.5 };
@@ -560,7 +633,7 @@ export class InputHandler {
     if (hit) {
       if (hit.type === 'unit') {
         const targetUnit = this.activeUnitsForSelection.find(u => u.id === hit.id);
-        if (targetUnit && targetUnit.team !== this.myTeam) {
+        if (targetUnit && targetUnit.state !== 'dead' && targetUnit.team !== this.myTeam) {
           this.dispatcher.dispatchAttack(unitIds, targetUnit.id);
           this.renderer.spawnOrderMarker(targetUnit.x, targetUnit.y, 'attack');
           const firstUnit = this.activeUnitsForSelection.find(u => unitIds.includes(u.id));
@@ -574,30 +647,35 @@ export class InputHandler {
           const cy = targetBldg.y + targetBldg.height / 2;
 
           if (targetBldg.team !== this.myTeam) {
-            // Attack enemy building
             this.dispatcher.dispatchAttack(unitIds, targetBldg.id);
             this.renderer.spawnOrderMarker(cx, cy, 'attack');
             const firstUnit = this.activeUnitsForSelection.find(u => unitIds.includes(u.id));
             soundManager.playAttackOrder(firstUnit?.type);
             return;
+          } else if (!targetBldg.isConstructed || targetBldg.hp < targetBldg.maxHp) {
+            this.dispatcher.dispatchRepair(unitIds, targetBldg.id);
+            this.renderer.spawnOrderMarker(cx, cy, 'gather');
+            soundManager.playBuild();
+            return;
+          } else if (
+            targetBldg.type === 'farm' ||
+            targetBldg.type === 'lumber_camp' ||
+            targetBldg.type === 'quarry' ||
+            targetBldg.type === 'mining_camp'
+          ) {
+            this.dispatcher.dispatchGather(unitIds, targetBldg.id);
+            this.renderer.spawnOrderMarker(cx, cy, 'gather');
+            soundManager.playOrder();
+            return;
           } else {
-            // Friendly building
-            if (!targetBldg.isConstructed || targetBldg.hp < targetBldg.maxHp) {
-              this.dispatcher.dispatchRepair(unitIds, targetBldg.id);
-              this.renderer.spawnOrderMarker(cx, cy, 'gather');
-              soundManager.playBuild();
-              return;
-            } else if (targetBldg.type === 'farm' || targetBldg.type === 'lumber_camp' || targetBldg.type === 'quarry' || targetBldg.type === 'mining_camp') {
-              this.dispatcher.dispatchGather(unitIds, targetBldg.id);
-              this.renderer.spawnOrderMarker(cx, cy, 'gather');
-              soundManager.playOrder();
-              return;
-            } else {
-              this.dispatcher.dispatchRepair(unitIds, targetBldg.id);
-              this.renderer.spawnOrderMarker(cx, cy, 'gather');
-              soundManager.playBuild();
-              return;
-            }
+            // Healthy friendly non-resource building: move beside it instead of dispatching redundant repair
+            const groundBeside = this.renderer.raycastGround(screenX, screenY);
+            const tx = groundBeside ? groundBeside.x : cx;
+            const tz = groundBeside ? groundBeside.z : cy;
+            this.dispatcher.dispatchMove(unitIds, { x: tx, y: tz });
+            this.renderer.spawnOrderMarker(tx, tz, 'move');
+            soundManager.playOrder();
+            return;
           }
         }
       } else if (hit.type === 'resource') {
@@ -615,7 +693,6 @@ export class InputHandler {
     const ground = this.renderer.raycastGround(screenX, screenY);
     if (!ground) return;
 
-    // Check if right-clicked inside friendly building footprint to repair/build/gather
     for (const b of this.activeBuildingsForSelection) {
       const margin = 0.5;
       if (
@@ -629,26 +706,23 @@ export class InputHandler {
           this.renderer.spawnOrderMarker(b.x + b.width / 2, b.y + b.height / 2, 'attack');
           const firstUnit = this.activeUnitsForSelection.find(u => unitIds.includes(u.id));
           soundManager.playAttackOrder(firstUnit?.type);
-        } else {
-          if (!b.isConstructed || b.hp < b.maxHp) {
-            this.dispatcher.dispatchRepair(unitIds, b.id);
-            this.renderer.spawnOrderMarker(b.x + b.width / 2, b.y + b.height / 2, 'gather');
-            soundManager.playBuild();
-          } else if (b.type === 'farm' || b.type === 'lumber_camp' || b.type === 'quarry' || b.type === 'mining_camp') {
-            this.dispatcher.dispatchGather(unitIds, b.id);
-            this.renderer.spawnOrderMarker(b.x + b.width / 2, b.y + b.height / 2, 'gather');
-            soundManager.playOrder();
-          } else {
-            this.dispatcher.dispatchRepair(unitIds, b.id);
-            this.renderer.spawnOrderMarker(b.x + b.width / 2, b.y + b.height / 2, 'gather');
-            soundManager.playBuild();
-          }
+          return;
+        } else if (!b.isConstructed || b.hp < b.maxHp) {
+          this.dispatcher.dispatchRepair(unitIds, b.id);
+          this.renderer.spawnOrderMarker(b.x + b.width / 2, b.y + b.height / 2, 'gather');
+          soundManager.playBuild();
+          return;
+        } else if (b.type === 'farm' || b.type === 'lumber_camp' || b.type === 'quarry' || b.type === 'mining_camp') {
+          this.dispatcher.dispatchGather(unitIds, b.id);
+          this.renderer.spawnOrderMarker(b.x + b.width / 2, b.y + b.height / 2, 'gather');
+          soundManager.playOrder();
+          return;
         }
-        return;
+        // Undamaged friendly non-resource building: fall through to move order
+        break;
       }
     }
 
-    // Check if right-clicked directly on a forest tile
     const tileX = Math.floor(ground.x);
     const tileY = Math.floor(ground.z);
     if (tileX >= 0 && tileX < this.mapWidth && tileY >= 0 && tileY < this.mapHeight) {
@@ -662,7 +736,6 @@ export class InputHandler {
       }
     }
 
-    // Check if right-clicked on or near any resource deposit (trees, stone, metal, fruit)
     for (const res of this.activeResourcesForSelection) {
       if (res.amount > 0) {
         const d = Math.hypot(res.x + 0.5 - ground.x, res.y + 0.5 - ground.z);
@@ -675,10 +748,8 @@ export class InputHandler {
       }
     }
 
-    // Right-clicked terrain -> Move
     this.dispatcher.dispatchMove(unitIds, { x: ground.x, y: ground.z });
     this.renderer.spawnOrderMarker(ground.x, ground.z, 'move');
     soundManager.playOrder();
-
   }
 }

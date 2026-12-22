@@ -19,9 +19,18 @@ import { UNIT_DEFINITIONS } from '../constants/units.js';
 import { BUILDING_DEFINITIONS } from '../constants/buildings.js';
 import { CIVILIZATIONS } from '../constants/civilizations.js';
 import { TECHNOLOGIES, AGE_ADVANCEMENT_REQUIREMENTS } from '../constants/technologies.js';
-import { generateMap, GeneratedMap } from './mapGenerator.js';
+import { generateMap, GeneratedMap, PRNG } from './mapGenerator.js';
 import { GridPathfinder } from './pathfinding.js';
 import { SpatialUnitGrid } from './spatialGrid.js';
+
+const MARKET_VALUE: Record<'food' | 'wood' | 'stone' | 'metal', number> = {
+  food: 1.0,
+  wood: 1.0,
+  stone: 1.2,
+  metal: 1.4
+};
+
+const WOOD_NODE_REGEX = /^res_wood_(\d+)_(\d+)$/;
 
 export interface AICommanderState {
   playerId: string;
@@ -33,6 +42,7 @@ export interface AICommanderState {
   harassUnitIds: string[];
   lastHarassTick: number;
   lastAllyHelpTick: number;
+  retreatEnteredTick?: number;
 }
 
 
@@ -62,24 +72,69 @@ export class SimulationEngine {
   private pendingEvents: GameEvent[] = [];
   private unitIdCounter: number = 1000;
   private buildingIdCounter: number = 2000;
+  private prodIdCounter: number = 1;
+  private prng: PRNG;
   private aiStates: Map<string, AICommanderState> = new Map();
   public teamExploredGrids: Map<number, Uint8Array> = new Map();
+  private teamDiscoveredEntities: Map<number, Set<string>> = new Map();
+  private clearedWoodTiles: [number, number][] = [];
+  private allClearedWoodTiles: [number, number][] = [];
+  private prevTerritoryTeam: Uint8Array;
+  private pendingTerritoryDelta: [number, number, number][] = [];
+  private totalLandTiles: number = 0;
+  private pathBackoffUntil: Map<string, number> = new Map();
+  private pathBackoffStep: Map<string, number> = new Map();
+  private lastPathDest: Map<string, { x: number; y: number }> = new Map();
+  private unitTickAStarBudget: number = 12;
+  private unitRepairResidue: Map<string, number> = new Map();
+  public recordedCommands: { tick: number; playerId: string; command: CommandPayload }[] = [];
 
   public getAIState(playerId: string): AICommanderState | undefined {
     return this.aiStates.get(playerId);
   }
 
-  constructor(settings: GameSettings, initialPlayers: { id: string; name: string; team: number; civ: CivName; color: string; isAi: boolean }[]) {
+  public getReplayCommands(): { tick: number; playerId: string; command: CommandPayload }[] {
+    return this.recordedCommands;
+  }
+
+  public getAllClearedWoodTiles(): [number, number][] {
+    return this.allClearedWoodTiles;
+  }
+
+  public getTerritoryTeamGrid(): number[] {
+    return Array.from(this.prevTerritoryTeam);
+  }
+
+  public getTerritoryCells(): [number, number, number][] {
+    const w = this.mapData.width;
+    const h = this.mapData.height;
+    const cells: [number, number, number][] = [];
+    for (let y = 0; y < h; y++) {
+      const rowOffset = y * w;
+      for (let x = 0; x < w; x++) {
+        const team = this.prevTerritoryTeam[rowOffset + x];
+        if (team > 0) cells.push([x, y, team]);
+      }
+    }
+    return cells;
+  }
+
+  constructor(settings: GameSettings, initialPlayers: { id: string; name: string; team: number; civ: CivName; color: string; isAi: boolean; aiDifficulty?: AIDifficulty; difficulty?: AIDifficulty }[]) {
     this.settings = settings;
+    this.prng = new PRNG(settings.seed);
     this.mapData = generateMap(settings.mapType, settings.mapSize, settings.seed, initialPlayers.length);
     this.pathfinder = new GridPathfinder(this.mapData.width, this.mapData.height);
     this.spatialGrid = new SpatialUnitGrid(this.mapData.width, this.mapData.height, 4);
+    this.prevTerritoryTeam = new Uint8Array(this.mapData.width * this.mapData.height);
 
     // Initial walkability from map tiles
     for (let y = 0; y < this.mapData.height; y++) {
       for (let x = 0; x < this.mapData.width; x++) {
         const tile = this.mapData.tiles[y * this.mapData.width + x];
         this.pathfinder.setWalkable(x, y, tile.walkable);
+        if (tile.terrain !== 'water' && tile.terrain !== 'mountain') {
+          this.totalLandTiles++;
+        }
       }
     }
 
@@ -110,7 +165,7 @@ export class SimulationEngine {
         civ: p.civ,
         color: p.color,
         isAi: p.isAi,
-        aiDifficulty: settings.aiDifficulty,
+        aiDifficulty: p.aiDifficulty ?? p.difficulty ?? settings.aiDifficulty,
         age: 'Founding Age',
         resources: { ...startingResources },
         population: 4, // 3 workers + 1 scout
@@ -133,11 +188,194 @@ export class SimulationEngine {
       this.spawnInitialBase(p.id, p.team, startPos);
     });
 
-    for (let t = 1; t <= 6; t++) {
+    for (let t = 1; t <= 8; t++) {
       this.teamExploredGrids.set(t, new Uint8Array(this.mapData.width * this.mapData.height));
+      this.teamDiscoveredEntities.set(t, new Set());
     }
     this.updateExploration();
     this.recalculateTerritory();
+  }
+
+  private getOwnedUnits(playerId: string, unitIds: unknown, maxCount: number = 200): UnitData[] {
+    if (!Array.isArray(unitIds)) return [];
+    const out: UnitData[] = [];
+    const seen = new Set<string>();
+    const limit = Math.min(unitIds.length, maxCount);
+    for (let i = 0; i < limit; i++) {
+      const uid = unitIds[i];
+      if (typeof uid !== 'string' || seen.has(uid)) continue;
+      seen.add(uid);
+      const u = this.units.get(uid);
+      if (u && u.ownerId === playerId && u.state !== 'dead') {
+        out.push(u);
+      }
+    }
+    return out;
+  }
+
+  private canAfford(player: PlayerState, cost: { food: number; wood: number; stone: number; metal: number; knowledge: number }, popCost: number = 0): boolean {
+    if (popCost > 0 && player.population + popCost > player.maxPopulation) return false;
+    return (
+      player.resources.food >= cost.food &&
+      player.resources.wood >= cost.wood &&
+      player.resources.stone >= cost.stone &&
+      player.resources.metal >= cost.metal &&
+      player.resources.knowledge >= cost.knowledge
+    );
+  }
+
+  private spendResources(player: PlayerState, cost: { food: number; wood: number; stone: number; metal: number; knowledge: number }): void {
+    player.resources.food -= cost.food;
+    player.resources.wood -= cost.wood;
+    player.resources.stone -= cost.stone;
+    player.resources.metal -= cost.metal;
+    player.resources.knowledge -= cost.knowledge;
+  }
+
+  private getEffectiveBuildingCost(player: PlayerState, type: BuildingType) {
+    const base = BUILDING_DEFINITIONS[type].cost;
+    const isEconomicCamp = type === 'lumber_camp' || type === 'quarry' || type === 'mining_camp';
+    if (player.civ === 'Veyran Confederacy' && isEconomicCamp) {
+      return {
+        food: Math.round(base.food * 0.8),
+        wood: Math.round(base.wood * 0.8),
+        stone: Math.round(base.stone * 0.8),
+        metal: Math.round(base.metal * 0.8),
+        knowledge: Math.round(base.knowledge * 0.8)
+      };
+    }
+    return base;
+  }
+
+  private getBuildingMaxHp(player: PlayerState | undefined, type: BuildingType): number {
+    const def = BUILDING_DEFINITIONS[type];
+    let hp = def.hp;
+    if (player) {
+      const civ = CIVILIZATIONS[player.civ];
+      hp = Math.round(hp * (civ?.buildingHpMultiplier ?? 1.0));
+      if (player.researchedTechs.includes('masonry')) {
+        hp = Math.round(hp * (1 + (TECHNOLOGIES.masonry.effects.buildingHpBonus ?? 0.25)));
+      }
+    }
+    return hp;
+  }
+
+  private getUnitMaxHp(player: PlayerState | undefined, unitType: UnitType): number {
+    const udef = UNIT_DEFINITIONS[unitType];
+    let hp = udef.hp;
+    if (player) {
+      // Ironvale Kingdom: Stronger Infantry (+15% HP)
+      if (player.civ === 'Ironvale Kingdom' && (unitType === 'basic_infantry' || unitType === 'spearman' || unitType === 'advanced_unit')) {
+        hp = Math.round(hp * 1.15);
+      }
+      if (unitType === 'cavalry' && player.researchedTechs.includes('barding_stirrups')) {
+        hp = Math.round(hp * (1 + (TECHNOLOGIES.barding_stirrups.effects.cavalryHpBonus ?? 0.25)));
+      }
+    }
+    return hp;
+  }
+
+  private getVisionBonus(player: PlayerState | undefined): number {
+    if (!player) return 0;
+    let bonus = 0;
+    if (player.civ === 'Nambara Alliance') bonus += 3;
+    if (player.researchedTechs.includes('cartography')) {
+      bonus += TECHNOLOGIES.cartography.effects.visionBonus ?? 2;
+    }
+    return bonus;
+  }
+
+  private refundQueueItem(player: PlayerState, item: BuildingData['productionQueue'][number]): void {
+    if (item.category === 'unit') {
+      const udef = UNIT_DEFINITIONS[item.itemType as UnitType];
+      if (udef) {
+        player.resources.food += udef.cost.food;
+        player.resources.wood += udef.cost.wood;
+        player.resources.stone += udef.cost.stone;
+        player.resources.metal += udef.cost.metal;
+        player.resources.knowledge += udef.cost.knowledge;
+        player.population = Math.max(0, player.population - udef.populationCost);
+      }
+    } else if (item.category === 'tech') {
+      const tech = TECHNOLOGIES[item.itemType];
+      if (tech) {
+        player.resources.food += tech.cost.food;
+        player.resources.wood += tech.cost.wood;
+        player.resources.stone += tech.cost.stone;
+        player.resources.metal += tech.cost.metal;
+        player.resources.knowledge += tech.cost.knowledge;
+      }
+    } else if (item.category === 'age') {
+      const matchedReq = Object.values(AGE_ADVANCEMENT_REQUIREMENTS).find(r => r.nextAge === item.itemType)
+        || AGE_ADVANCEMENT_REQUIREMENTS[player.age];
+      if (matchedReq) {
+        player.resources.food += matchedReq.cost.food;
+        player.resources.wood += matchedReq.cost.wood;
+        player.resources.stone += matchedReq.cost.stone;
+        player.resources.metal += matchedReq.cost.metal;
+        player.resources.knowledge += matchedReq.cost.knowledge;
+      }
+    }
+  }
+
+  private removeDeadUnit(unitId: string): void {
+    this.units.delete(unitId);
+    this.pathBackoffUntil.delete(unitId);
+    this.pathBackoffStep.delete(unitId);
+    this.lastPathDest.delete(unitId);
+    this.unitRepairResidue.delete(unitId);
+  }
+
+  private requestPathWithBackoff(unit: UnitData, destX: number, destY: number, maxSteps: number = 6000): boolean {
+    const backoff = this.pathBackoffUntil.get(unit.id) ?? 0;
+    const prevDest = this.lastPathDest.get(unit.id);
+    const destMoved = !prevDest || Math.hypot(prevDest.x - destX, prevDest.y - destY) > 1.5;
+
+    if (!destMoved && this.currentTick < backoff) {
+      return false;
+    }
+    if (this.unitTickAStarBudget <= 0) {
+      return false;
+    }
+    this.unitTickAStarBudget--;
+    this.lastPathDest.set(unit.id, { x: destX, y: destY });
+    const path = this.pathfinder.findPath(unit.x, unit.y, destX, destY, maxSteps);
+    unit.path = path;
+    if (path.length === 0 && Math.hypot(destX - unit.x, destY - unit.y) > 2.5) {
+      const prevStep = this.pathBackoffStep.get(unit.id) ?? 20;
+      const nextStep = Math.min(160, prevStep * 2);
+      this.pathBackoffStep.set(unit.id, nextStep);
+      this.pathBackoffUntil.set(unit.id, this.currentTick + nextStep);
+    } else {
+      this.pathBackoffStep.delete(unit.id);
+      this.pathBackoffUntil.delete(unit.id);
+    }
+    return path.length > 0;
+  }
+
+  private updatePlayerScores(): void {
+    const ages: AgeName[] = ['Founding Age', 'Kingdom Age', 'Imperial Age', 'Industrial Age'];
+    const livingUnitCounts = new Map<string, number>();
+    for (const u of this.units.values()) {
+      if (u.state !== 'dead') {
+        livingUnitCounts.set(u.ownerId, (livingUnitCounts.get(u.ownerId) || 0) + 1);
+      }
+    }
+    for (const p of this.players.values()) {
+      const rg = p.stats.resourcesGathered;
+      const resTotal = rg.food + rg.wood + rg.stone + rg.metal + rg.knowledge;
+      const ageIdx = Math.max(0, ages.indexOf(p.age));
+      const unitCount = livingUnitCounts.get(p.id) || 0;
+      p.stats.score = Math.round(
+        100 +
+        resTotal * 0.1 +
+        p.stats.buildingsConstructed * 50 +
+        p.stats.enemiesDefeated * 30 +
+        p.stats.technologiesResearched * 100 +
+        unitCount * 15 +
+        ageIdx * 250
+      );
+    }
   }
 
 
@@ -189,6 +427,13 @@ export class SimulationEngine {
         ) {
           return false;
         }
+      }
+    }
+
+    // Prevent building directly over active resource nodes
+    for (const node of this.resourceNodes.values()) {
+      if (node.amount > 0 && node.x >= px && node.x < px + def.width && node.y >= py && node.y < py + def.height) {
+        return false;
       }
     }
 
@@ -253,6 +498,8 @@ export class SimulationEngine {
   private spawnInitialBase(ownerId: string, team: number, rawPos: Vector2D): void {
     const pos = this.findSafeStartingBasePosition(rawPos);
     // Spawn Town Centre (4x4)
+    const ownerPlayer = this.players.get(ownerId);
+    const tcMaxHp = this.getBuildingMaxHp(ownerPlayer, 'town_centre');
     const tcDef = BUILDING_DEFINITIONS.town_centre;
     const tcId = `bldg_${this.buildingIdCounter++}`;
     const tc: BuildingData = {
@@ -264,8 +511,8 @@ export class SimulationEngine {
       y: pos.y,
       width: tcDef.width,
       height: tcDef.height,
-      hp: tcDef.hp,
-      maxHp: tcDef.hp,
+      hp: tcMaxHp,
+      maxHp: tcMaxHp,
       isConstructed: true,
       constructionProgress: 100,
       productionQueue: [],
@@ -440,6 +687,18 @@ export class SimulationEngine {
   }
 
   public processCommand(playerId: string, cmd: CommandPayload): boolean {
+    const ok = this.processCommandInternal(playerId, cmd);
+    if (ok && this.recordedCommands.length < 50000) {
+      this.recordedCommands.push({
+        tick: this.currentTick,
+        playerId,
+        command: JSON.parse(JSON.stringify(cmd))
+      });
+    }
+    return ok;
+  }
+
+  private processCommandInternal(playerId: string, cmd: CommandPayload): boolean {
     if (!cmd || typeof cmd !== 'object' || typeof cmd.type !== 'string') return false;
     const player = this.players.get(playerId);
     if (!player || player.isDefeated) return false;
@@ -449,36 +708,34 @@ export class SimulationEngine {
         if (!Array.isArray(cmd.unitIds) || !cmd.target || !Number.isFinite(cmd.target.x) || !Number.isFinite(cmd.target.y)) {
           return false;
         }
-        cmd.target.x = Math.max(0, Math.min(this.mapData.width - 1, cmd.target.x));
-        cmd.target.y = Math.max(0, Math.min(this.mapData.height - 1, cmd.target.y));
-        const unitIdList = cmd.unitIds.slice(0, 200);
-        const validUnits: UnitData[] = [];
-        for (const uid of unitIdList) {
-          const u = this.units.get(uid);
-          if (u && u.ownerId === playerId && u.state !== 'dead') {
-            validUnits.push(u);
-            u.autoExploring = false;
-          }
-        }
+        const tx = Math.max(0, Math.min(this.mapData.width - 1, cmd.target.x));
+        const ty = Math.max(0, Math.min(this.mapData.height - 1, cmd.target.y));
+        const targetPt = { x: tx, y: ty };
+        const validUnits = this.getOwnedUnits(playerId, cmd.unitIds, 200);
         if (validUnits.length === 0) return false;
+        for (const u of validUnits) {
+          u.autoExploring = false;
+        }
 
-        const positions = this.calculateFormationPositions(validUnits, cmd.target, cmd.formation || 'line');
+        const positions = this.calculateFormationPositions(validUnits, targetPt, cmd.formation || 'line');
 
         for (const unit of validUnits) {
           unit.state = 'moving';
           unit.targetEntityId = undefined;
           unit.stuckTicks = 0;
 
-          const slot = positions.get(unit.id) || cmd.target;
+          const slot = positions.get(unit.id) || targetPt;
           unit.targetX = slot.x;
           unit.targetY = slot.y;
           unit.guardX = slot.x;
           unit.guardY = slot.y;
+          this.pathBackoffUntil.delete(unit.id);
+          this.pathBackoffStep.delete(unit.id);
 
           if (unit.type === 'dragon') {
             unit.path = [{ x: slot.x, y: slot.y }];
           } else {
-            unit.path = this.pathfinder.findPath(unit.x, unit.y, slot.x, slot.y);
+            unit.path = this.pathfinder.findPath(unit.x, unit.y, slot.x, slot.y, 15000);
           }
         }
         return true;
@@ -487,8 +744,8 @@ export class SimulationEngine {
       case 'TRADE_COMMODITY': {
         if (!Number.isFinite(cmd.buyAmount) || !Number.isFinite(cmd.sellAmount)) return false;
         if (cmd.buyAmount <= 0 || cmd.sellAmount <= 0) return false;
-        const validResTypes: ResourceType[] = ['food', 'wood', 'stone', 'metal', 'knowledge'];
-        if (!validResTypes.includes(cmd.buyResource) || !validResTypes.includes(cmd.sellResource)) return false;
+        const tradeable: ('food' | 'wood' | 'stone' | 'metal')[] = ['food', 'wood', 'stone', 'metal'];
+        if (!tradeable.includes(cmd.buyResource as any) || !tradeable.includes(cmd.sellResource as any)) return false;
         if (cmd.buyResource === cmd.sellResource) return false;
 
         // Player must own an operational constructed Market to trade commodities
@@ -497,8 +754,11 @@ export class SimulationEngine {
         );
         if (!hasMarket) return false;
 
-        // Fair trade ratio check (prevent infinite free resource generation exploits)
-        if (cmd.sellAmount < cmd.buyAmount * 0.7) return false;
+        // Strict server-side rate table with 35% market spread (no arbitrage loops possible)
+        const buyVal = MARKET_VALUE[cmd.buyResource as 'food' | 'wood' | 'stone' | 'metal'];
+        const sellVal = MARKET_VALUE[cmd.sellResource as 'food' | 'wood' | 'stone' | 'metal'];
+        const minSellRequired = Math.ceil((cmd.buyAmount * (buyVal / sellVal)) * 1.35);
+        if (cmd.sellAmount < minSellRequired) return false;
 
         if (player.resources[cmd.sellResource] < cmd.sellAmount) return false;
         player.resources[cmd.sellResource] -= cmd.sellAmount;
@@ -511,13 +771,17 @@ export class SimulationEngine {
         if (!Array.isArray(cmd.unitIds) || !['aggressive', 'defensive', 'stand_ground'].includes(cmd.stance)) {
           return false;
         }
-        for (const uid of cmd.unitIds) {
-          const unit = this.units.get(uid);
-          if (!unit || unit.ownerId !== playerId || unit.state === 'dead') continue;
+        const units = this.getOwnedUnits(playerId, cmd.unitIds, 200);
+        if (units.length === 0) return false;
+        for (const unit of units) {
           unit.autoExploring = false;
           unit.stance = cmd.stance;
           unit.guardX = unit.x;
           unit.guardY = unit.y;
+          if (cmd.stance === 'stand_ground' && unit.state === 'moving') {
+            unit.state = 'idle';
+            unit.path = undefined;
+          }
         }
         return true;
       }
@@ -529,15 +793,21 @@ export class SimulationEngine {
         const targetTeam = targetUnit?.team ?? targetBuilding?.team;
 
         if (targetTeam === undefined || targetTeam === player.team) return false;
+        if (targetUnit && targetUnit.state === 'dead') return false;
+        if (targetBuilding && targetBuilding.hp <= 0) return false;
 
-        for (let uIdx = 0; uIdx < cmd.unitIds.length; uIdx++) {
-          const uid = cmd.unitIds[uIdx];
-          const unit = this.units.get(uid);
-          if (!unit || unit.ownerId !== playerId || unit.state === 'dead') continue;
+        const units = this.getOwnedUnits(playerId, cmd.unitIds, 200);
+        if (units.length === 0) return false;
+
+        for (let uIdx = 0; uIdx < units.length; uIdx++) {
+          const unit = units[uIdx];
+          if (unit.type === 'trade_cart') continue;
 
           unit.state = 'attacking';
           unit.targetEntityId = cmd.targetEntityId;
           unit.stuckTicks = 0;
+          this.pathBackoffUntil.delete(unit.id);
+          this.pathBackoffStep.delete(unit.id);
 
           const udef = UNIT_DEFINITIONS[unit.type];
           let attackRange = udef.attackRange;
@@ -626,11 +896,11 @@ export class SimulationEngine {
         let node = this.resourceNodes.get(cmd.resourceNodeId);
         const bldg = this.buildings.get(cmd.resourceNodeId);
 
-        // Dynamic on-demand wood node instantiation for any forest tile
-        if (!node && cmd.resourceNodeId.startsWith('res_wood_')) {
-          const parts = cmd.resourceNodeId.split('_');
-          const tx = parseInt(parts[2], 10);
-          const ty = parseInt(parts[3], 10);
+        // Dynamic on-demand wood node instantiation for any forest tile (strict ID format)
+        if (!node && WOOD_NODE_REGEX.test(cmd.resourceNodeId)) {
+          const match = WOOD_NODE_REGEX.exec(cmd.resourceNodeId)!;
+          const tx = parseInt(match[1], 10);
+          const ty = parseInt(match[2], 10);
           if (tx >= 0 && tx < this.mapData.width && ty >= 0 && ty < this.mapData.height) {
             const tile = this.mapData.tiles[ty * this.mapData.width + tx];
             if (tile && tile.terrain === 'forest') {
@@ -690,15 +960,15 @@ export class SimulationEngine {
           }
         }
 
-        for (const uid of cmd.unitIds) {
-          const unit = this.units.get(uid);
-          if (!unit || unit.ownerId !== playerId || unit.type !== 'worker' || unit.state === 'dead') continue;
-
+        const workersToGather = this.getOwnedUnits(playerId, cmd.unitIds, 200).filter(u => u.type === 'worker');
+        for (const unit of workersToGather) {
           unit.state = 'gathering';
           unit.targetEntityId = targetId;
           unit.targetX = targetPosX;
           unit.targetY = targetPosY;
-          unit.path = this.pathfinder.findPath(unit.x, unit.y, targetPosX, targetPosY);
+          this.pathBackoffUntil.delete(unit.id);
+          this.pathBackoffStep.delete(unit.id);
+          unit.path = this.pathfinder.findPath(unit.x, unit.y, targetPosX, targetPosY, 15000);
         }
         return true;
       }
@@ -707,7 +977,7 @@ export class SimulationEngine {
       case 'BUILD': {
         if (!cmd.buildingType || !BUILDING_DEFINITIONS[cmd.buildingType]) return false;
         if (!cmd.position || !Number.isFinite(cmd.position.x) || !Number.isFinite(cmd.position.y)) return false;
-        if (!Array.isArray(cmd.unitIds)) (cmd as any).unitIds = [];
+        const unitIdsInput = Array.isArray(cmd.unitIds) ? cmd.unitIds : [];
         const def = BUILDING_DEFINITIONS[cmd.buildingType];
         if (!def) return false;
 
@@ -717,14 +987,9 @@ export class SimulationEngine {
           return false;
         }
 
-        // Check resource cost
-        if (
-          player.resources.food < def.cost.food ||
-          player.resources.wood < def.cost.wood ||
-          player.resources.stone < def.cost.stone ||
-          player.resources.metal < def.cost.metal ||
-          player.resources.knowledge < def.cost.knowledge
-        ) {
+        // Check effective resource cost (applies Veyran cheaper economic camps trait)
+        const effCost = this.getEffectiveBuildingCost(player, cmd.buildingType);
+        if (!this.canAfford(player, effCost)) {
           return false;
         }
 
@@ -736,13 +1001,10 @@ export class SimulationEngine {
         }
 
         // Deduct resources
-        player.resources.food -= def.cost.food;
-        player.resources.wood -= def.cost.wood;
-        player.resources.stone -= def.cost.stone;
-        player.resources.metal -= def.cost.metal;
-        player.resources.knowledge -= def.cost.knowledge;
+        this.spendResources(player, effCost);
 
-        // Create building site
+        // Create building site (includes Ironvale buildingHpMultiplier + masonry)
+        const maxHp = this.getBuildingMaxHp(player, cmd.buildingType);
         const bldgId = `bldg_${this.buildingIdCounter++}`;
         const newBuilding: BuildingData = {
           id: bldgId,
@@ -753,8 +1015,8 @@ export class SimulationEngine {
           y: py,
           width: def.width,
           height: def.height,
-          hp: Math.max(10, Math.floor((player.researchedTechs.includes('masonry') ? Math.round(def.hp * 1.25) : def.hp) * 0.1)),
-          maxHp: player.researchedTechs.includes('masonry') ? Math.round(def.hp * 1.25) : def.hp,
+          hp: Math.max(10, Math.floor(maxHp * 0.1)),
+          maxHp,
           isConstructed: false,
           constructionProgress: 0,
           productionQueue: []
@@ -768,14 +1030,19 @@ export class SimulationEngine {
           }
         }
 
-        // Auto-assign workers: use cmd.unitIds if workers provided, otherwise find closest available worker
-        let assignedWorkers: UnitData[] = [];
-        for (const uid of cmd.unitIds) {
-          const unit = this.units.get(uid);
-          if (unit && unit.ownerId === playerId && unit.type === 'worker' && unit.state !== 'dead') {
-            assignedWorkers.push(unit);
+        // Nudge any living units standing inside the new building footprint to adjacent walkable tiles
+        for (const u of this.units.values()) {
+          if (u.state !== 'dead' && u.type !== 'dragon' && u.x >= px && u.x < px + def.width && u.y >= py && u.y < py + def.height) {
+            const safe = this.findAdjacentWalkableToBuilding(px, py, def.width, def.height, u.x, u.y);
+            if (safe) {
+              u.x = safe.x;
+              u.y = safe.y;
+            }
           }
         }
+
+        // Auto-assign workers: use cmd.unitIds if workers provided, otherwise find closest available worker
+        let assignedWorkers: UnitData[] = this.getOwnedUnits(playerId, unitIdsInput, 200).filter(u => u.type === 'worker');
 
         if (assignedWorkers.length === 0) {
           let closestW: UnitData | null = null;
@@ -818,15 +1085,15 @@ export class SimulationEngine {
 
         const targetTile = this.findAdjacentWalkableToBuilding(bldg.x, bldg.y, bldg.width, bldg.height) || { x: bldg.x, y: bldg.y };
 
-        for (const uid of cmd.unitIds) {
-          const unit = this.units.get(uid);
-          if (!unit || unit.ownerId !== playerId || unit.type !== 'worker' || unit.state === 'dead') continue;
-
+        const repairWorkers = this.getOwnedUnits(playerId, cmd.unitIds, 200).filter(u => u.type === 'worker');
+        for (const unit of repairWorkers) {
           unit.state = isUnfinished ? 'building' : 'repairing';
           unit.targetEntityId = cmd.buildingId;
           unit.targetX = targetTile.x;
           unit.targetY = targetTile.y;
-          unit.path = this.pathfinder.findPath(unit.x, unit.y, targetTile.x, targetTile.y);
+          this.pathBackoffUntil.delete(unit.id);
+          this.pathBackoffStep.delete(unit.id);
+          unit.path = this.pathfinder.findPath(unit.x, unit.y, targetTile.x, targetTile.y, 15000);
         }
         return true;
       }
@@ -839,8 +1106,7 @@ export class SimulationEngine {
         const udef = UNIT_DEFINITIONS[cmd.unitType];
         const isAllowedProducer = udef && (
           udef.producedAt === bldg.type ||
-          (cmd.unitType === 'dragon' && (bldg.type === 'town_centre' || bldg.type === 'fort')) ||
-          (cmd.unitType === 'advanced_unit' && (bldg.type === 'fort' || bldg.type === 'barracks'))
+          Boolean(udef.extraProducedAt?.includes(bldg.type))
         );
         if (!udef || !isAllowedProducer) return false;
 
@@ -894,7 +1160,7 @@ export class SimulationEngine {
         }
 
         bldg.productionQueue.push({
-          id: `prod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          id: `prod_${this.prodIdCounter++}`,
           itemType: cmd.unitType,
           category: 'unit',
           progress: 0,
@@ -907,7 +1173,7 @@ export class SimulationEngine {
       case 'RESEARCH_TECH': {
         if (typeof cmd.buildingId !== 'string' || typeof cmd.techId !== 'string') return false;
         const bldg = this.buildings.get(cmd.buildingId);
-        if (!bldg || bldg.ownerId !== playerId || !bldg.isConstructed) return false;
+        if (!bldg || bldg.ownerId !== playerId || !bldg.isConstructed || bldg.type !== 'research_hall') return false;
 
         const tech = TECHNOLOGIES[cmd.techId];
         if (!tech || player.researchedTechs.includes(tech.id)) return false;
@@ -1015,31 +1281,54 @@ export class SimulationEngine {
       }
 
       case 'TOGGLE_AUTO_EXPLORE': {
-        if (!Array.isArray(cmd.unitIds)) return false;
-        for (const uid of cmd.unitIds) {
-          const unit = this.units.get(uid);
-          if (unit && unit.ownerId === playerId && unit.type === 'scout' && unit.state !== 'dead') {
-            unit.autoExploring = cmd.enabled !== undefined ? cmd.enabled : !unit.autoExploring;
-            if (unit.autoExploring) {
-              const target = this.findNextExplorationTarget(unit);
-              if (target) {
-                const path = this.pathfinder.findPath(unit.x, unit.y, target.x, target.y);
-                if (path && path.length > 0) {
-                  unit.targetX = target.x;
-                  unit.targetY = target.y;
-                  unit.path = path;
-                  unit.state = 'moving';
-                }
-              }
-            } else {
-              if (unit.state === 'moving') {
-                unit.state = 'idle';
-                unit.path = undefined;
+        const scouts = this.getOwnedUnits(playerId, cmd.unitIds, 200).filter(u => u.type === 'scout');
+        for (const unit of scouts) {
+          unit.autoExploring = cmd.enabled !== undefined ? cmd.enabled : !unit.autoExploring;
+          if (unit.autoExploring) {
+            const target = this.findNextExplorationTarget(unit);
+            if (target) {
+              const path = this.pathfinder.findPath(unit.x, unit.y, target.x, target.y, 12000);
+              if (path && path.length > 0) {
+                unit.targetX = target.x;
+                unit.targetY = target.y;
+                unit.path = path;
+                unit.state = 'moving';
               }
             }
+          } else if (unit.state === 'moving') {
+            unit.state = 'idle';
+            unit.path = undefined;
           }
         }
         return true;
+      }
+
+      case 'DELETE_ENTITIES': {
+        if (!Array.isArray(cmd.entityIds)) return false;
+        const ids = cmd.entityIds.slice(0, 200);
+        let deletedAny = false;
+        for (const eid of ids) {
+          if (typeof eid !== 'string') continue;
+          const u = this.units.get(eid);
+          if (u && u.ownerId === playerId && u.state !== 'dead') {
+            const udef = UNIT_DEFINITIONS[u.type];
+            player.population = Math.max(0, player.population - (udef?.populationCost ?? 1));
+            this.removeDeadUnit(eid);
+            this.pendingEvents.push({ type: 'UNIT_DIED', unitId: eid });
+            deletedAny = true;
+            continue;
+          }
+          const b = this.buildings.get(eid);
+          if (b && b.ownerId === playerId) {
+            this.destroyBuilding(eid);
+            deletedAny = true;
+          }
+        }
+        if (deletedAny) {
+          this.syncPlayerPopulation(playerId);
+          this.checkVictoryConditions();
+        }
+        return deletedAny;
       }
 
       case 'CANCEL_PRODUCTION': {
@@ -1050,47 +1339,18 @@ export class SimulationEngine {
         if (!item) return false;
 
         // 100% Cost & Population Refund (Classic Age of Empires & Rise of Nations mechanic)
-        if (item.category === 'unit') {
-          const udef = UNIT_DEFINITIONS[item.itemType as UnitType];
-          if (udef) {
-            player.resources.food += udef.cost.food;
-            player.resources.wood += udef.cost.wood;
-            player.resources.stone += udef.cost.stone;
-            player.resources.metal += udef.cost.metal;
-            player.resources.knowledge += udef.cost.knowledge;
-            player.population -= udef.populationCost;
-          }
-        } else if (item.category === 'tech') {
-          const tech = TECHNOLOGIES[item.itemType];
-          if (tech) {
-            player.resources.food += tech.cost.food;
-            player.resources.wood += tech.cost.wood;
-            player.resources.stone += tech.cost.stone;
-            player.resources.metal += tech.cost.metal;
-            player.resources.knowledge += tech.cost.knowledge;
-          }
-        } else if (item.category === 'age') {
-          const currentReq = AGE_ADVANCEMENT_REQUIREMENTS[player.age];
-          if (currentReq) {
-            player.resources.food += currentReq.cost.food;
-            player.resources.wood += currentReq.cost.wood;
-            player.resources.stone += currentReq.cost.stone;
-            player.resources.metal += currentReq.cost.metal;
-            player.resources.knowledge += currentReq.cost.knowledge;
-          }
-        }
-
+        this.refundQueueItem(player, item);
         bldg.productionQueue.splice(cmd.queueIndex, 1);
         return true;
       }
 
       case 'TRANSFER_RESOURCES': {
-        if (typeof cmd.recipientId !== 'string') return false;
+        if (typeof cmd.recipientId !== 'string' || cmd.recipientId === playerId) return false;
         const validResTypes: ResourceType[] = ['food', 'wood', 'stone', 'metal', 'knowledge'];
         if (!validResTypes.includes(cmd.resource)) return false;
         if (!Number.isFinite(cmd.amount) || cmd.amount <= 0 || isNaN(cmd.amount)) return false;
         const recipient = this.players.get(cmd.recipientId);
-        if (!recipient || recipient.team !== player.team || cmd.amount <= 0) return false;
+        if (!recipient || recipient.team !== player.team || recipient.isDefeated) return false;
 
         const currentAmt = player.resources[cmd.resource];
         if (currentAmt < cmd.amount) return false;
@@ -1153,11 +1413,15 @@ export class SimulationEngine {
     // 2. Units Tick (movement, attack, gather, build, repair)
     this.updateUnits(dt);
 
-    // Auto-assign idle workers to available jobs (every 20 ticks = 1 second)
+    // Auto-assign idle workers to available jobs (every 20 ticks = 1 second, budget-capped to prevent tick spikes)
     if (this.currentTick % 20 === 0) {
+      let autoAssigned = 0;
       for (const unit of this.units.values()) {
+        if (autoAssigned >= 8) break;
         if (unit.type === 'worker' && unit.state === 'idle' && (!unit.carriedResourceAmount || unit.carriedResourceAmount === 0)) {
-          this.assignWorkerToBestJob(unit);
+          const owner = this.players.get(unit.ownerId);
+          if (owner && owner.isAi) continue;
+          if (this.assignWorkerToBestJob(unit)) autoAssigned++;
         }
       }
     }
@@ -1165,9 +1429,10 @@ export class SimulationEngine {
     // 3. Buildings Tick (construction, production, defensive attacks)
     this.updateBuildings(dt);
 
-    // 4. Territory Tick (every 20 ticks = 1 second)
+    // 4. Territory & Score Tick (every 20 ticks = 1 second)
     if (this.currentTick % 20 === 0) {
       this.recalculateTerritory();
+      this.updatePlayerScores();
     }
 
     // 5. AI Decision Loop (every 10 ticks = 0.5s)
@@ -1220,6 +1485,14 @@ export class SimulationEngine {
   }
 
   private updateUnits(dt: number): void {
+    // Sweep any externally marked dead units before simulation step
+    for (const [uid, u] of this.units) {
+      if (u.state === 'dead') {
+        this.removeDeadUnit(uid);
+      }
+    }
+    this.unitTickAStarBudget = 12;
+
     for (const unit of this.units.values()) {
       if (unit.state === 'dead') continue;
 
@@ -1228,11 +1501,9 @@ export class SimulationEngine {
         if (unit.state === 'idle' || !unit.path || unit.path.length === 0) {
           const nextTarget = this.findNextExplorationTarget(unit);
           if (nextTarget) {
-            const path = this.pathfinder.findPath(unit.x, unit.y, nextTarget.x, nextTarget.y);
-            if (path && path.length > 0) {
+            if (this.requestPathWithBackoff(unit, nextTarget.x, nextTarget.y, 8000)) {
               unit.targetX = nextTarget.x;
               unit.targetY = nextTarget.y;
-              unit.path = path;
               unit.state = 'moving';
             }
           }
@@ -1244,9 +1515,21 @@ export class SimulationEngine {
       if (!player) continue;
 
       const civ = CIVILIZATIONS[player.civ];
-      let speed = def.speed * (civ?.militarySpeedMultiplier ?? 1.0);
-      if (unit.type === 'cavalry' && player.researchedTechs.includes('barding_stirrups')) speed *= 1.1;
-      if ((unit.type === 'basic_infantry' || unit.type === 'spearman') && player.researchedTechs.includes('forced_march')) speed *= 1.15;
+      let speed = def.speed;
+      // Apply civ speed multipliers only to relevant unit roles (never workers/siege)
+      if (player.civ === 'Nambara Alliance') {
+        if (unit.type === 'cavalry' || unit.type === 'scout') {
+          speed *= civ.militarySpeedMultiplier;
+        }
+      } else if (unit.type !== 'worker' && unit.type !== 'trade_cart' && unit.type !== 'siege_unit') {
+        speed *= civ?.militarySpeedMultiplier ?? 1.0;
+      }
+      if (unit.type === 'cavalry' && player.researchedTechs.includes('barding_stirrups')) {
+        speed *= 1 + (TECHNOLOGIES.barding_stirrups.effects.cavalrySpeedBonus ?? 0.10);
+      }
+      if ((unit.type === 'basic_infantry' || unit.type === 'spearman') && player.researchedTechs.includes('forced_march')) {
+        speed *= 1 + (TECHNOLOGIES.forced_march.effects.movementSpeedBonus ?? 0.15);
+      }
 
       // Cooldown decrements
       if (unit.attackCooldown > 0) unit.attackCooldown -= dt;
@@ -1254,7 +1537,7 @@ export class SimulationEngine {
 
       // Auto-aggro & defensive scan for idle combat units (instant first-tick response, interleaved subsequent ticks)
       const shouldScanAggro = (unit as any).lastAggroTick === undefined || (this.currentTick - (unit as any).lastAggroTick >= 2);
-      if (unit.type !== 'worker' && unit.type !== 'scout' && unit.state === 'idle' && shouldScanAggro) {
+      if (unit.type !== 'worker' && unit.type !== 'scout' && unit.type !== 'trade_cart' && unit.state === 'idle' && shouldScanAggro) {
         (unit as any).lastAggroTick = this.currentTick;
         let nearestEnemyId: string | undefined;
         const currentStance = unit.stance || 'aggressive';
@@ -1318,9 +1601,14 @@ export class SimulationEngine {
         if (!nearestEnemyId) {
           for (const eb of this.buildings.values()) {
             if (eb.team !== unit.team && eb.hp > 0) {
-              const cx = eb.x + eb.width / 2;
-              const cy = eb.y + eb.height / 2;
-              const d = Math.hypot(cx - unit.x, cy - unit.y);
+              const clampedX = Math.max(eb.x, Math.min(eb.x + eb.width, unit.x));
+              const clampedY = Math.max(eb.y, Math.min(eb.y + eb.height, unit.y));
+              const d = Math.hypot(unit.x - clampedX, unit.y - clampedY);
+              if (currentStance === 'stand_ground' && d > attackRange + 0.3) continue;
+              if (currentStance === 'defensive') {
+                const distFromPost = Math.hypot(clampedX - guardOriginX, clampedY - guardOriginY);
+                if (distFromPost > 6.0) continue;
+              }
               if (d < minEnemyDist) {
                 minEnemyDist = d;
                 nearestEnemyId = eb.id;
@@ -1363,11 +1651,11 @@ export class SimulationEngine {
             }
           }
 
-          const destCenterX = targetBldg.x + targetBldg.width / 2;
-          const destCenterY = targetBldg.y + targetBldg.height / 2;
-          const dist = Math.hypot(destCenterX - unit.x, destCenterY - unit.y);
+          const clampedX = Math.max(targetBldg.x, Math.min(targetBldg.x + targetBldg.width, unit.x));
+          const clampedY = Math.max(targetBldg.y, Math.min(targetBldg.y + targetBldg.height, unit.y));
+          const distToEdge = Math.hypot(unit.x - clampedX, unit.y - clampedY);
 
-          if (dist <= 2.2) {
+          if (distToEdge <= 1.8) {
             const goldEarned = unit.tradeGoldYield || 20;
             const owner = this.players.get(unit.ownerId);
             if (owner) {
@@ -1389,13 +1677,17 @@ export class SimulationEngine {
 
             const nextBldg = unit.tradeTargetId ? this.buildings.get(unit.tradeTargetId) : undefined;
             if (nextBldg) {
-              unit.targetX = nextBldg.x + nextBldg.width / 2;
-              unit.targetY = nextBldg.y + nextBldg.height / 2;
-              unit.path = this.pathfinder.findPath(unit.x, unit.y, unit.targetX, unit.targetY);
+              const nextAdj = this.findAdjacentWalkableToBuilding(nextBldg.x, nextBldg.y, nextBldg.width, nextBldg.height, unit.x, unit.y);
+              unit.targetX = nextAdj ? nextAdj.x : nextBldg.x + nextBldg.width / 2;
+              unit.targetY = nextAdj ? nextAdj.y : nextBldg.y + nextBldg.height / 2;
+              this.requestPathWithBackoff(unit, unit.targetX, unit.targetY, 8000);
             }
           } else {
             if (!unit.path || unit.path.length === 0) {
-              unit.path = this.pathfinder.findPath(unit.x, unit.y, destCenterX, destCenterY);
+              const destAdj = this.findAdjacentWalkableToBuilding(targetBldg.x, targetBldg.y, targetBldg.width, targetBldg.height, unit.x, unit.y);
+              const tx = destAdj ? destAdj.x : clampedX;
+              const ty = destAdj ? destAdj.y : clampedY;
+              this.requestPathWithBackoff(unit, tx, ty, 8000);
             }
             this.stepUnitMovement(unit, speed, dt);
           }
@@ -1449,10 +1741,15 @@ export class SimulationEngine {
               this.executeUnitAttack(unit, targetUnit, targetBldg, def, player);
               unit.attackCooldown = def.attackCooldown;
             }
+          } else if (unit.stance === 'stand_ground') {
+            // Hold position — drop out-of-range target without chasing
+            unit.state = 'idle';
+            unit.targetEntityId = undefined;
+            unit.path = undefined;
           } else {
             // Move closer towards target or optimal standoff firing perimeter
             const needsNewPath = !unit.path || unit.path.length === 0;
-            if (needsNewPath || (this.currentTick % 25 === 0 && unit.path)) {
+            if (needsNewPath || (this.currentTick % 25 === 0 && unit.path && targetUnit)) {
               let moveTargetX = aimX;
               let moveTargetY = aimY;
               if (unit.type === 'dragon') {
@@ -1493,7 +1790,7 @@ export class SimulationEngine {
                 if (unit.type === 'dragon') {
                   unit.path = [{ x: moveTargetX, y: moveTargetY }];
                 } else {
-                  unit.path = this.pathfinder.findPath(unit.x, unit.y, moveTargetX, moveTargetY);
+                  this.requestPathWithBackoff(unit, moveTargetX, moveTargetY, 6000);
                 }
               }
             }
@@ -1508,7 +1805,10 @@ export class SimulationEngine {
             break;
           }
 
-          const maxCarry = player.researchedTechs.includes('logistics_caravans') ? 25 : 15;
+          const carryBonus = player.researchedTechs.includes('logistics_caravans')
+            ? (TECHNOLOGIES.logistics_caravans.effects.workerCarryBonus ?? 5)
+            : 0;
+          const maxCarry = 15 + carryBonus;
 
           // If bag is full, return to nearest drop-off
           if (unit.carriedResourceAmount >= maxCarry) {
@@ -1536,9 +1836,9 @@ export class SimulationEngine {
                 }
               }
             } else {
-              if (!unit.path || unit.path.length === 0 || this.currentTick % 20 === 0) {
+              if (!unit.path || unit.path.length === 0) {
                 const targetTile = this.findAdjacentWalkableToBuilding(farmBldg.x, farmBldg.y, farmBldg.width, farmBldg.height) || { x: clampedX, y: clampedY };
-                unit.path = this.pathfinder.findPath(unit.x, unit.y, targetTile.x, targetTile.y);
+                this.requestPathWithBackoff(unit, targetTile.x, targetTile.y, 6000);
               }
               this.stepUnitMovement(unit, speed, dt);
             }
@@ -1574,9 +1874,16 @@ export class SimulationEngine {
               unit.gatherCooldown = 1.0;
 
               if (node.amount <= 0) {
-                // Free up walkability if it was wood
+                // Free up walkability & permanently convert depleted forest tile so wood cannot respawn infinitely
                 if (node.type === 'wood') {
                   this.pathfinder.setWalkable(node.x, node.y, true);
+                  const tile = this.mapData.tiles[node.y * this.mapData.width + node.x];
+                  if (tile && tile.terrain === 'forest') {
+                    tile.terrain = this.settings.mapType === 'desert_oasis' ? 'sand' : 'grass';
+                    tile.walkable = true;
+                    this.clearedWoodTiles.push([node.x, node.y]);
+                    this.allClearedWoodTiles.push([node.x, node.y]);
+                  }
                 }
                 this.resourceNodes.delete(node.id);
               }
@@ -1586,9 +1893,9 @@ export class SimulationEngine {
               }
             }
           } else {
-            if (!unit.path || unit.path.length === 0 || this.currentTick % 20 === 0) {
+            if (!unit.path || unit.path.length === 0) {
               const targetSpot = this.pathfinder.findNearestWalkable(node.x, node.y, 4) || { x: node.x, y: node.y };
-              unit.path = this.pathfinder.findPath(unit.x, unit.y, targetSpot.x, targetSpot.y);
+              this.requestPathWithBackoff(unit, targetSpot.x, targetSpot.y, 6000);
             }
             this.stepUnitMovement(unit, speed, dt);
           }
@@ -1609,24 +1916,39 @@ export class SimulationEngine {
           const dist = Math.hypot(dropX - unit.x, dropY - unit.y);
 
           if (dist <= Math.max(dropOff.width, dropOff.height) + 1.2) {
-            // Deposit resources
+            // Deposit resources (exact tech effects from TECHNOLOGIES constants)
             if (unit.carriedResourceType && unit.carriedResourceAmount > 0) {
               let bonus = civ.gatherRateMultiplier;
-              if (unit.carriedResourceType === 'wood' && player.researchedTechs.includes('forestry_axes')) bonus *= 1.3;
-              if (unit.carriedResourceType === 'food' && player.researchedTechs.includes('crop_rotation')) bonus *= 1.3;
-              if ((unit.carriedResourceType === 'stone' || unit.carriedResourceType === 'metal') && player.researchedTechs.includes('deep_shaft_mining')) bonus *= 1.3;
+              if (unit.carriedResourceType === 'wood' && player.researchedTechs.includes('forestry_axes')) {
+                bonus *= 1 + (TECHNOLOGIES.forestry_axes.effects.gatherWoodBonus ?? 0.20);
+              }
+              if (unit.carriedResourceType === 'food' && player.researchedTechs.includes('crop_rotation')) {
+                const targetBldg = unit.targetEntityId ? this.buildings.get(unit.targetEntityId) : undefined;
+                if (targetBldg && targetBldg.type === 'farm') {
+                  bonus *= 1 + (TECHNOLOGIES.crop_rotation.effects.gatherFoodBonus ?? 0.25);
+                }
+              }
+              if ((unit.carriedResourceType === 'stone' || unit.carriedResourceType === 'metal') && player.researchedTechs.includes('deep_shaft_mining')) {
+                bonus *= 1 + (TECHNOLOGIES.deep_shaft_mining.effects.gatherStoneMetalBonus ?? 0.25);
+              }
 
               const totalAdded = Math.round(unit.carriedResourceAmount * bonus);
-              player.resources[unit.carriedResourceType] += totalAdded;
-              player.stats.resourcesGathered[unit.carriedResourceType] += totalAdded;
-
               if (this.settings.sharedTeamEconomy) {
-                for (const tm of this.players.values()) {
-                  if (tm.team === player.team && tm.id !== player.id && !tm.isDefeated) {
-                    tm.resources[unit.carriedResourceType] += totalAdded;
-                    tm.stats.resourcesGathered[unit.carriedResourceType] += totalAdded;
-                  }
+                // Split evenly across living teammates so total team gain === totalAdded (no duplication!)
+                const teamMembers = Array.from(this.players.values()).filter(
+                  tm => tm.team === player.team && !tm.isDefeated
+                );
+                const count = Math.max(1, teamMembers.length);
+                const share = Math.floor(totalAdded / count);
+                const remainder = totalAdded - share * count;
+                for (const tm of teamMembers) {
+                  const amount = share + (tm.id === player.id ? remainder : 0);
+                  tm.resources[unit.carriedResourceType] += amount;
+                  tm.stats.resourcesGathered[unit.carriedResourceType] += amount;
                 }
+              } else {
+                player.resources[unit.carriedResourceType] += totalAdded;
+                player.stats.resourcesGathered[unit.carriedResourceType] += totalAdded;
               }
 
               unit.carriedResourceAmount = 0;
@@ -1657,9 +1979,9 @@ export class SimulationEngine {
               }
             }
           } else {
-            if (!unit.path || unit.path.length === 0 || this.currentTick % 20 === 0) {
+            if (!unit.path || unit.path.length === 0) {
               const targetTile = this.findAdjacentWalkableToBuilding(dropOff.x, dropOff.y, dropOff.width, dropOff.height) || { x: dropX, y: dropY };
-              unit.path = this.pathfinder.findPath(unit.x, unit.y, targetTile.x, targetTile.y);
+              this.requestPathWithBackoff(unit, targetTile.x, targetTile.y, 6000);
             }
             this.stepUnitMovement(unit, speed, dt);
           }
@@ -1691,7 +2013,8 @@ export class SimulationEngine {
               if (player.researchedTechs.includes('architecture')) rate *= 1.25;
 
               bldg.constructionProgress += rate * dt;
-              bldg.hp = Math.min(bldg.maxHp, Math.floor((bldg.constructionProgress / 100) * bldg.maxHp));
+              const progressHp = Math.floor((0.10 + 0.90 * Math.min(100, bldg.constructionProgress) / 100) * bldg.maxHp);
+              bldg.hp = Math.min(bldg.maxHp, Math.max(bldg.hp, progressHp));
 
               if (bldg.constructionProgress >= 100) {
                 bldg.isConstructed = true;
@@ -1699,6 +2022,7 @@ export class SimulationEngine {
                 bldg.hp = bldg.maxHp;
                 player.stats.buildingsConstructed++;
                 player.maxPopulation += defBldg.populationProvided;
+                this.territoryDirty = true;
 
                 this.pendingEvents.push({ type: 'BUILDING_COMPLETED', buildingId: bldg.id });
                 unit.state = 'idle';
@@ -1715,12 +2039,27 @@ export class SimulationEngine {
                 this.assignWorkerToBestJob(unit);
               }
             } else if (bldg.hp < bldg.maxHp) {
-              // Repairing
-              bldg.hp = Math.min(bldg.maxHp, bldg.hp + 40 * dt);
-              if (bldg.hp >= bldg.maxHp) {
+              // Repairing (35% of build cost scaled proportionally across repaired HP)
+              const hpToRestore = Math.min(bldg.maxHp - bldg.hp, 40 * dt);
+              const defBldg = BUILDING_DEFINITIONS[bldg.type];
+              const ratio = (hpToRestore / Math.max(1, bldg.maxHp)) * 0.35;
+              const costWood = defBldg.cost.wood * ratio;
+              const costStone = defBldg.cost.stone * ratio;
+              const costMetal = defBldg.cost.metal * ratio;
+              const bldgOwner = this.players.get(bldg.ownerId) || player;
+              if (bldgOwner.resources.wood >= costWood && bldgOwner.resources.stone >= costStone && bldgOwner.resources.metal >= costMetal) {
+                bldgOwner.resources.wood -= costWood;
+                bldgOwner.resources.stone -= costStone;
+                bldgOwner.resources.metal -= costMetal;
+                bldg.hp = Math.min(bldg.maxHp, bldg.hp + hpToRestore);
+                if (bldg.hp >= bldg.maxHp) {
+                  unit.state = 'idle';
+                  unit.targetEntityId = undefined;
+                  this.assignWorkerToBestJob(unit);
+                }
+              } else {
                 unit.state = 'idle';
                 unit.targetEntityId = undefined;
-                this.assignWorkerToBestJob(unit);
               }
             } else {
               unit.state = 'idle';
@@ -1728,9 +2067,9 @@ export class SimulationEngine {
               this.assignWorkerToBestJob(unit);
             }
           } else {
-            if (!unit.path || unit.path.length === 0 || this.currentTick % 20 === 0) {
+            if (!unit.path || unit.path.length === 0) {
               const targetTile = this.findAdjacentWalkableToBuilding(bldg.x, bldg.y, bldg.width, bldg.height) || { x: clampedX, y: clampedY };
-              unit.path = this.pathfinder.findPath(unit.x, unit.y, targetTile.x, targetTile.y);
+              this.requestPathWithBackoff(unit, targetTile.x, targetTile.y, 6000);
             }
             this.stepUnitMovement(unit, speed, dt);
           }
@@ -1809,11 +2148,9 @@ export class SimulationEngine {
         if (unit.type === 'scout' && unit.autoExploring) {
           const nextTarget = this.findNextExplorationTarget(unit);
           if (nextTarget) {
-            const path = this.pathfinder.findPath(unit.x, unit.y, nextTarget.x, nextTarget.y);
-            if (path && path.length > 0) {
+            if (this.requestPathWithBackoff(unit, nextTarget.x, nextTarget.y, 8000)) {
               unit.targetX = nextTarget.x;
               unit.targetY = nextTarget.y;
-              unit.path = path;
               unit.state = 'moving';
             }
           }
@@ -1857,9 +2194,15 @@ export class SimulationEngine {
         // Skip problematic waypoint
         unit.path.shift();
       } else if (unit.targetX !== undefined && unit.targetY !== undefined) {
-        // Recalculate path from clean nearby tile
+        // Recalculate path from clean nearby tile with backoff
         const safeStart = this.pathfinder.findNearestWalkable(unit.x, unit.y, 8) || { x: unit.x, y: unit.y };
-        unit.path = this.pathfinder.findPath(safeStart.x, safeStart.y, unit.targetX, unit.targetY);
+        const origX = unit.x;
+        const origY = unit.y;
+        unit.x = safeStart.x;
+        unit.y = safeStart.y;
+        this.requestPathWithBackoff(unit, unit.targetX, unit.targetY, 6000);
+        unit.x = origX;
+        unit.y = origY;
       } else {
         unit.path = undefined;
         if (unit.state === 'moving') unit.state = 'idle';
@@ -1876,14 +2219,23 @@ export class SimulationEngine {
   ): void {
     let damage = def.damage;
 
-    // Apply military upgrades
-    if ((attacker.type === 'basic_infantry' || attacker.type === 'spearman') && player.researchedTechs.includes('forged_blades')) damage *= 1.2;
-    if (attacker.type === 'ranged_infantry' && player.researchedTechs.includes('bodkin_arrows')) damage *= 1.2;
-    if (attacker.type === 'siege_unit' && player.researchedTechs.includes('siege_engineering')) damage *= 1.35;
+    // Apply military upgrades from TECHNOLOGIES definitions
+    if ((attacker.type === 'basic_infantry' || attacker.type === 'spearman') && player.researchedTechs.includes('forged_blades')) {
+      damage *= 1 + (TECHNOLOGIES.forged_blades.effects.infantryDamageBonus ?? 0.20);
+    }
+    if (attacker.type === 'ranged_infantry' && player.researchedTechs.includes('bodkin_arrows')) {
+      damage *= 1 + (TECHNOLOGIES.bodkin_arrows.effects.rangedDamageBonus ?? 0.20);
+    }
+    if (attacker.type === 'siege_unit' && player.researchedTechs.includes('siege_engineering')) {
+      damage *= 1 + (TECHNOLOGIES.siege_engineering.effects.siegeDamageBonus ?? 0.35);
+    }
 
     if (targetUnit) {
       const bonus = def.bonusMultiplierVs?.[targetUnit.type] || 1.0;
-      const finalDamage = Math.round(damage * bonus);
+      const targetDef = UNIT_DEFINITIONS[targetUnit.type];
+      const isRanged = (def.attackRange ?? 1.0) >= 2.5;
+      const armor = isRanged ? (targetDef?.pierceArmor ?? 0) : (targetDef?.meleeArmor ?? 0);
+      const finalDamage = Math.max(1, Math.round(damage * bonus) - armor);
       targetUnit.hp -= finalDamage;
 
       this.pendingEvents.push({
@@ -1897,37 +2249,44 @@ export class SimulationEngine {
         targetUnit.state = 'dead';
         const targetOwner = this.players.get(targetUnit.ownerId);
         if (targetOwner) {
-          const targetDef = UNIT_DEFINITIONS[targetUnit.type];
           targetOwner.population = Math.max(0, targetOwner.population - targetDef.populationCost);
         }
         player.stats.enemiesDefeated++;
         this.pendingEvents.push({ type: 'UNIT_DIED', unitId: targetUnit.id, killerId: attacker.id });
+        this.removeDeadUnit(targetUnit.id);
         attacker.state = 'idle';
         attacker.targetEntityId = undefined;
         attacker.path = undefined;
         this.checkVictoryConditions();
       } else {
-        // Retaliate if idle or gathering
-        if (targetUnit.type !== 'worker' && (targetUnit.state === 'idle' || targetUnit.state === 'moving')) {
-          targetUnit.state = 'attacking';
-          targetUnit.targetEntityId = attacker.id;
+        // Retaliate only if idle (respect stand_ground and explicit moving commands!)
+        if (targetUnit.type !== 'worker' && targetUnit.type !== 'trade_cart' && targetUnit.state === 'idle') {
+          const distToAttacker = Math.hypot(attacker.x - targetUnit.x, attacker.y - targetUnit.y);
+          const targetPlayer = this.players.get(targetUnit.ownerId);
+          let targetRange = targetDef.attackRange;
+          if (targetUnit.type === 'ranged_infantry' && targetPlayer?.researchedTechs.includes('bodkin_arrows')) {
+            targetRange += 1.0;
+          }
+          if (targetUnit.stance !== 'stand_ground' || distToAttacker <= targetRange + 0.3) {
+            targetUnit.state = 'attacking';
+            targetUnit.targetEntityId = attacker.id;
+          }
         }
-        // Nearby friendly military units rush to defend
-        for (const ally of this.units.values()) {
-          if (ally.team === targetUnit.team && ally.id !== targetUnit.id && ally.type !== 'worker' && ally.type !== 'scout') {
-            if (ally.state === 'idle' || ally.state === 'moving') {
-              const d = Math.hypot(ally.x - targetUnit.x, ally.y - targetUnit.y);
-              if (d <= 25) {
-                ally.state = 'attacking';
-                ally.targetEntityId = attacker.id;
-              }
+        // Nearby idle friendly military units rush to defend (never hijack moving or stand_ground units!)
+        const defenders = this.spatialGrid.queryInRadius(targetUnit.x, targetUnit.y, 25);
+        for (let i = 0; i < defenders.length; i++) {
+          const ally = defenders[i];
+          if (ally.team === targetUnit.team && ally.id !== targetUnit.id && ally.type !== 'worker' && ally.type !== 'scout' && ally.type !== 'trade_cart') {
+            if (ally.state === 'idle' && ally.stance !== 'stand_ground') {
+              ally.state = 'attacking';
+              ally.targetEntityId = attacker.id;
             }
           }
         }
       }
     } else if (targetBldg) {
       const bonus = def.bonusMultiplierVs?.['buildings'] || 1.0;
-      const finalDamage = Math.round(damage * bonus);
+      const finalDamage = Math.max(1, Math.round(damage * bonus));
       targetBldg.hp -= finalDamage;
 
       this.pendingEvents.push({
@@ -1943,15 +2302,14 @@ export class SimulationEngine {
         attacker.targetEntityId = undefined;
         attacker.path = undefined;
       } else {
-        // Nearby friendly military defenders rush to defend structure
-        for (const ally of this.units.values()) {
-          if (ally.team === targetBldg.team && ally.type !== 'worker' && ally.type !== 'scout') {
-            if (ally.state === 'idle' || ally.state === 'moving') {
-              const d = Math.hypot(ally.x - targetBldg.x, ally.y - targetBldg.y);
-              if (d <= 30) {
-                ally.state = 'attacking';
-                ally.targetEntityId = attacker.id;
-              }
+        // Nearby idle friendly military defenders rush to defend structure (respect stand_ground & moving!)
+        const defenders = this.spatialGrid.queryInRadius(targetBldg.x + targetBldg.width / 2, targetBldg.y + targetBldg.height / 2, 30);
+        for (let i = 0; i < defenders.length; i++) {
+          const ally = defenders[i];
+          if (ally.team === targetBldg.team && ally.type !== 'worker' && ally.type !== 'scout' && ally.type !== 'trade_cart') {
+            if (ally.state === 'idle' && ally.stance !== 'stand_ground') {
+              ally.state = 'attacking';
+              ally.targetEntityId = attacker.id;
             }
           }
         }
@@ -1995,8 +2353,12 @@ export class SimulationEngine {
           }
 
           if (closestEnemy) {
-            let dmg = def.attackDamage;
-            if (bldg.type === 'watchtower' && player.researchedTechs.includes('arrow_slits')) dmg *= 1.25;
+            let rawDmg = def.attackDamage;
+            if (bldg.type === 'watchtower' && player.researchedTechs.includes('arrow_slits')) {
+              rawDmg *= 1 + (TECHNOLOGIES.arrow_slits.effects.towerBonus ?? 0.25);
+            }
+            const udef = UNIT_DEFINITIONS[closestEnemy.type];
+            const dmg = Math.max(1, Math.round(rawDmg) - (udef?.pierceArmor ?? 0));
 
             closestEnemy.hp -= dmg;
             bldg.attackCooldown = def.attackCooldown || 1.5;
@@ -2012,10 +2374,12 @@ export class SimulationEngine {
               closestEnemy.state = 'dead';
               const enemyOwner = this.players.get(closestEnemy.ownerId);
               if (enemyOwner) {
-                const udef = UNIT_DEFINITIONS[closestEnemy.type];
                 enemyOwner.population = Math.max(0, enemyOwner.population - udef.populationCost);
               }
+              player.stats.enemiesDefeated++;
               this.pendingEvents.push({ type: 'UNIT_DIED', unitId: closestEnemy.id, killerId: bldg.id });
+              this.removeDeadUnit(closestEnemy.id);
+              this.checkVictoryConditions();
             }
           }
         }
@@ -2106,21 +2470,23 @@ export class SimulationEngine {
     const uid = `unit_${this.unitIdCounter++}`;
     const player = this.players.get(bldg.ownerId);
 
-    // Find spawn spot at building edge
+    // Find spawn spot at building edge (findAdjacentWalkableToBuilding already returns tile center .5!)
     let spawnX = bldg.x + bldg.width + 0.5;
     let spawnY = bldg.y + bldg.height / 2;
 
-    const walkableSpot = this.findAdjacentWalkableToBuilding(bldg.x, bldg.y, bldg.width, bldg.height, spawnX, spawnY) ||
-      this.pathfinder.findNearestWalkable(spawnX, spawnY, 8);
-    if (walkableSpot) {
-      spawnX = walkableSpot.x + 0.5;
-      spawnY = walkableSpot.y + 0.5;
+    const adjSpot = this.findAdjacentWalkableToBuilding(bldg.x, bldg.y, bldg.width, bldg.height, spawnX, spawnY);
+    if (adjSpot) {
+      spawnX = adjSpot.x;
+      spawnY = adjSpot.y;
+    } else {
+      const nearSpot = this.pathfinder.findNearestWalkable(spawnX, spawnY, 8);
+      if (nearSpot) {
+        spawnX = nearSpot.x + 0.5;
+        spawnY = nearSpot.y + 0.5;
+      }
     }
 
-    let maxHp = udef.hp;
-    if (unitType === 'cavalry' && player?.researchedTechs.includes('barding_stirrups')) {
-      maxHp = Math.round(maxHp * 1.25);
-    }
+    const maxHp = this.getUnitMaxHp(player, unitType);
 
     const unit: UnitData = {
       id: uid,
@@ -2275,21 +2641,14 @@ export class SimulationEngine {
     const player = this.players.get(bldg.ownerId);
     if (player) {
       const def = BUILDING_DEFINITIONS[bldg.type];
-      player.maxPopulation = Math.max(10, player.maxPopulation - def.populationProvided);
+      if (bldg.isConstructed) {
+        player.maxPopulation = Math.max(10, player.maxPopulation - def.populationProvided);
+      }
 
-      // Refund units in production queue
+      // 100% refund for ALL queued items (units incl. knowledge, technologies, and age advances)
       if (bldg.productionQueue && bldg.productionQueue.length > 0) {
         for (const item of bldg.productionQueue) {
-          if (item.category === 'unit') {
-            const udef = UNIT_DEFINITIONS[item.itemType as UnitType];
-            if (udef) {
-              player.population = Math.max(0, player.population - udef.populationCost);
-              player.resources.food += udef.cost.food;
-              player.resources.wood += udef.cost.wood;
-              player.resources.stone += udef.cost.stone;
-              player.resources.metal += udef.cost.metal;
-            }
-          }
+          this.refundQueueItem(player, item);
         }
       }
       this.syncPlayerPopulation(player.id);
@@ -2329,11 +2688,15 @@ export class SimulationEngine {
     const w = this.mapData.width;
     const h = this.mapData.height;
 
+    const visionSources: { team: number; x: number; y: number; r: number }[] = [];
+
     for (const u of this.units.values()) {
       if (u.state === 'dead') continue;
       const grid = this.teamExploredGrids.get(u.team);
       if (!grid) continue;
-      const r = UNIT_DEFINITIONS[u.type]?.visionRange || 8;
+      const owner = this.players.get(u.ownerId);
+      const r = (UNIT_DEFINITIONS[u.type]?.visionRange || 8) + this.getVisionBonus(owner);
+      visionSources.push({ team: u.team, x: u.x, y: u.y, r });
       const minX = Math.max(0, Math.floor(u.x - r));
       const maxX = Math.min(w - 1, Math.ceil(u.x + r));
       const minY = Math.max(0, Math.floor(u.y - r));
@@ -2352,9 +2715,12 @@ export class SimulationEngine {
       if (b.hp <= 0) continue;
       const grid = this.teamExploredGrids.get(b.team);
       if (!grid) continue;
-      const r = (BUILDING_DEFINITIONS[b.type] as any)?.visionRange || 10;
+      const owner = this.players.get(b.ownerId);
+      const baseR = b.isConstructed ? ((BUILDING_DEFINITIONS[b.type] as any)?.visionRange || 10) : 3;
+      const r = baseR + (b.isConstructed ? this.getVisionBonus(owner) : 0);
       const cx = b.x + b.width / 2;
       const cy = b.y + b.height / 2;
+      visionSources.push({ team: b.team, x: cx, y: cy, r });
       const minX = Math.max(0, Math.floor(cx - r));
       const maxX = Math.min(w - 1, Math.ceil(cx + r));
       const minY = Math.max(0, Math.floor(cy - r));
@@ -2364,6 +2730,40 @@ export class SimulationEngine {
         for (let x = minX; x <= maxX; x++) {
           if ((x - cx) ** 2 + (y - cy) ** 2 <= r2) {
             grid[y * w + x] = 1;
+          }
+        }
+      }
+    }
+
+    // Update per-team discovered enemy buildings/units (fog-of-war AI fairness)
+    for (const [team, set] of this.teamDiscoveredEntities) {
+      // Prune destroyed/dead entities from memory
+      for (const id of set) {
+        if (!this.units.has(id) && !this.buildings.has(id)) {
+          set.delete(id);
+        }
+      }
+      const grid = this.teamExploredGrids.get(team);
+      if (!grid) continue;
+      // Enemy buildings persist in memory once tile is explored
+      for (const b of this.buildings.values()) {
+        if (b.team !== team && b.hp > 0) {
+          const cx = Math.min(w - 1, Math.max(0, Math.floor(b.x + b.width / 2)));
+          const cy = Math.min(h - 1, Math.max(0, Math.floor(b.y + b.height / 2)));
+          if (grid[cy * w + cx] === 1) {
+            set.add(b.id);
+          }
+        }
+      }
+      // Enemy units remembered when spotted inside active vision (or recent exploration)
+      const teamSources = visionSources.filter(s => s.team === team);
+      for (const u of this.units.values()) {
+        if (u.team === team || u.state === 'dead') continue;
+        for (let i = 0; i < teamSources.length; i++) {
+          const src = teamSources[i];
+          if ((u.x - src.x) ** 2 + (u.y - src.y) ** 2 <= src.r * src.r) {
+            set.add(u.id);
+            break;
           }
         }
       }
@@ -2389,7 +2789,7 @@ export class SimulationEngine {
     }
     if (unexploredResources.length > 0) {
       unexploredResources.sort((a, b) => a.dist - b.dist);
-      const chosen = unexploredResources[Math.floor(Math.random() * Math.min(3, unexploredResources.length))];
+      const chosen = unexploredResources[Math.floor(this.prng.next() * Math.min(3, unexploredResources.length))];
       return { x: chosen.x, y: chosen.y };
     }
 
@@ -2426,7 +2826,7 @@ export class SimulationEngine {
 
     if (candidates.length > 0) {
       candidates.sort((a, b) => a.dist - b.dist);
-      const pickIdx = Math.min(candidates.length - 1, Math.floor(Math.random() * Math.min(3, candidates.length)));
+      const pickIdx = Math.min(candidates.length - 1, Math.floor(this.prng.next() * Math.min(3, candidates.length)));
       const chosen = candidates[pickIdx];
       return { x: chosen.x, y: chosen.y };
     }
@@ -2434,15 +2834,15 @@ export class SimulationEngine {
     // Priority 4: All explored - scout enemy structures and perimeters
     const enemyBldgs = Array.from(this.buildings.values()).filter(b => b.team !== unit.team && b.hp > 0);
     if (enemyBldgs.length > 0) {
-      const randBldg = enemyBldgs[Math.floor(Math.random() * enemyBldgs.length)];
+      const randBldg = enemyBldgs[Math.floor(this.prng.next() * enemyBldgs.length)];
       const adj = this.findAdjacentWalkableToBuilding(randBldg.x, randBldg.y, randBldg.width, randBldg.height);
       if (adj) return adj;
     }
 
     // Fallback: random walkable perimeter point
     for (let attempts = 0; attempts < 15; attempts++) {
-      const rx = Math.floor(Math.random() * (w - 6) + 3);
-      const ry = Math.floor(Math.random() * (h - 6) + 3);
+      const rx = Math.floor(this.prng.next() * (w - 6) + 3);
+      const ry = Math.floor(this.prng.next() * (h - 6) + 3);
       if (this.pathfinder.isWalkable(rx, ry)) {
         return { x: rx, y: ry };
       }
@@ -2454,6 +2854,9 @@ export class SimulationEngine {
   private recalculateTerritory(): void {
     if (!this.territoryDirty) return;
     this.territoryDirty = false;
+    const w = this.mapData.width;
+    const h = this.mapData.height;
+
     // Reset tile territory
     for (const tile of this.mapData.tiles) {
       tile.territoryOwnerId = undefined;
@@ -2471,18 +2874,30 @@ export class SimulationEngine {
       const r = def.territoryRadius;
 
       const minX = Math.max(0, Math.floor(cx - r));
-      const maxX = Math.min(this.mapData.width - 1, Math.ceil(cx + r));
+      const maxX = Math.min(w - 1, Math.ceil(cx + r));
       const minY = Math.max(0, Math.floor(cy - r));
-      const maxY = Math.min(this.mapData.height - 1, Math.ceil(cy + r));
+      const maxY = Math.min(h - 1, Math.ceil(cy + r));
 
       for (let y = minY; y <= maxY; y++) {
         for (let x = minX; x <= maxX; x++) {
           const dist = Math.hypot(x - cx, y - cy);
           if (dist <= r) {
-            const tile = this.mapData.tiles[y * this.mapData.width + x];
+            const tile = this.mapData.tiles[y * w + x];
             tile.territoryOwnerId = bldg.ownerId;
             tile.territoryTeam = bldg.team;
           }
+        }
+      }
+    }
+
+    // Record changed territory cells for compact delta broadcast
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const team = this.mapData.tiles[idx].territoryTeam ?? 0;
+        if (this.prevTerritoryTeam[idx] !== team) {
+          this.prevTerritoryTeam[idx] = team;
+          this.pendingTerritoryDelta.push([x, y, team]);
         }
       }
     }
@@ -2637,11 +3052,16 @@ export class SimulationEngine {
       }
     }
 
-    // Weight need based on existing stockpile + active workforce
-    const woodScore = player.resources.wood + workersOnWood * 120;
-    const stoneScore = player.resources.stone + workersOnStone * 140;
-    const metalScore = player.resources.metal + workersOnMetal * 140;
-    const foodScore = player.resources.food + workersOnFood * 150;
+    // Weight need based on existing stockpile, active workforce, and next-age resource deficits
+    const nextAgeCost = AGE_ADVANCEMENT_REQUIREMENTS[player.age]?.cost;
+    const foodDeficit = nextAgeCost ? Math.max(0, nextAgeCost.food - player.resources.food) : 0;
+    const woodDeficit = nextAgeCost ? Math.max(0, nextAgeCost.wood - player.resources.wood) : 0;
+    const stoneDeficit = nextAgeCost ? Math.max(0, nextAgeCost.stone - player.resources.stone) : 0;
+    const metalDeficit = nextAgeCost ? Math.max(0, nextAgeCost.metal - player.resources.metal) : 0;
+    const woodScore = player.resources.wood + workersOnWood * 120 - woodDeficit * 2.5;
+    const stoneScore = player.resources.stone + workersOnStone * 140 - stoneDeficit * 2.5;
+    const metalScore = player.resources.metal + workersOnMetal * 140 - metalDeficit * 2.5;
+    const foodScore = player.resources.food + workersOnFood * 110 - foodDeficit * 2.5;
 
     const resourcePriorities: ResourceType[] = (['wood', 'stone', 'metal', 'food'] as ResourceType[]).sort((a, b) => {
       const scoreA = a === 'food' ? foodScore : a === 'wood' ? woodScore : a === 'stone' ? stoneScore : metalScore;
@@ -2880,15 +3300,32 @@ export class SimulationEngine {
       const ageReq = AGE_ADVANCEMENT_REQUIREMENTS[player.age];
       const isAlreadyAdvancing = myBuildings.some(b => b.productionQueue.some(q => q.category === 'age'));
 
+      // Eagerly save resources for age advancement once baseline economy & barracks are ready
+      const hasBasicBase = myBuildings.some(b => b.type === 'barracks') && myBuildings.filter(b => b.type === 'farm').length >= 2;
       let isSavingForAge = false;
       if (ageReq && ageReq.nextAge && !isAlreadyAdvancing && workers.length >= minWorkersForAge) {
         if (
-          workers.length >= minWorkersForAge ||
-          (player.resources.food >= ageReq.cost.food * 0.7 && player.resources.wood >= ageReq.cost.wood * 0.7)
+          (diffTier !== 'easy' && hasBasicBase) ||
+          (player.resources.food >= ageReq.cost.food * 0.55 &&
+            player.resources.wood >= ageReq.cost.wood * 0.55 &&
+            player.resources.knowledge >= Math.max(0, ageReq.cost.knowledge * 0.55))
         ) {
           isSavingForAge = true;
         }
       }
+
+      // Helper enforcing age-saving reserve so military spam cannot starve age advancement
+      const canSpendWithReserve = (cost: { food: number; wood: number; stone: number; metal: number; knowledge: number }, popCost: number = 0, bypassReserve: boolean = false): boolean => {
+        if (!this.canAfford(player, cost, popCost)) return false;
+        if (!isSavingForAge || bypassReserve || !ageReq || !ageReq.nextAge) return true;
+        return (
+          player.resources.food - cost.food >= ageReq.cost.food &&
+          player.resources.wood - cost.wood >= ageReq.cost.wood &&
+          player.resources.stone - cost.stone >= ageReq.cost.stone &&
+          player.resources.metal - cost.metal >= ageReq.cost.metal &&
+          player.resources.knowledge - cost.knowledge >= ageReq.cost.knowledge
+        );
+      };
 
       // Base anchor point: preferably Town Centre, otherwise any owned building or unit
       const tc = myBuildings.find(b => b.type === 'town_centre' && b.isConstructed) || myBuildings.find(b => b.type === 'town_centre');
@@ -2937,10 +3374,11 @@ export class SimulationEngine {
             }
           }
         } else if (myBuildings.length > 0) {
-          // All Town Centres destroyed, but player has other buildings: spawn an emergency refugee worker
+          // Emergency AI recovery: spawn a standard-HP refugee worker if all TCs & workers lost while buildings remain
           const spawnAnchor = myBuildings[0];
           const spot = this.findAdjacentWalkableToBuilding(spawnAnchor.x, spawnAnchor.y, spawnAnchor.width, spawnAnchor.height) || { x: spawnAnchor.x, y: spawnAnchor.y };
           const workerId = `unit_${this.unitIdCounter++}`;
+          const workerHp = UNIT_DEFINITIONS.worker.hp;
           const refugeeWorker: UnitData = {
             id: workerId,
             type: 'worker',
@@ -2948,8 +3386,8 @@ export class SimulationEngine {
             team: player.team,
             x: spot.x,
             y: spot.y,
-            hp: 100,
-            maxHp: 100,
+            hp: workerHp,
+            maxHp: workerHp,
             state: 'idle',
             attackCooldown: 0,
             gatherCooldown: 0,
@@ -3119,11 +3557,13 @@ export class SimulationEngine {
       const farmCount = myBuildings.filter(b => b.type === 'farm').length;
       const towerCount = myBuildings.filter(b => b.type === 'watchtower').length;
       const lumberCampCount = myBuildings.filter(b => b.type === 'lumber_camp').length;
+      const quarryCount = myBuildings.filter(b => b.type === 'quarry').length;
       const miningCampCount = myBuildings.filter(b => b.type === 'mining_camp').length;
+      const marketCount = myBuildings.filter(b => b.type === 'market').length;
 
-      // Scaled maximums based on Age & Difficulty
+      // Scaled maximums based on Age & Difficulty (avoid Founding Age barracks spam blocking age-up)
       const maxBarracks =
-        player.age === 'Founding Age' ? (diffTier === 'toughest' || diffTier === 'tough' ? 2 : 1) :
+        player.age === 'Founding Age' ? (player.resources.wood > 500 && player.resources.stone > 200 ? 2 : 1) :
         player.age === 'Kingdom Age' ? (diffTier === 'toughest' ? 4 : diffTier === 'tough' ? 3 : 2) :
         (diffTier === 'toughest' ? 5 : diffTier === 'tough' ? 4 : 3);
       const maxArchery =
@@ -3139,154 +3579,72 @@ export class SimulationEngine {
         (diffTier === 'toughest' ? 3 : diffTier === 'tough' ? 2 : 1) : 0;
       const maxForts =
         player.age === 'Founding Age' ? 0 :
-        player.age === 'Kingdom Age' ? (diffTier === 'toughest' ? 2 : diffTier === 'easy' ? 0 : 1) :
+        player.age === 'Kingdom Age' ? 0 :
         (diffTier === 'toughest' ? 4 : diffTier === 'tough' ? 3 : diffTier === 'standard' ? 2 : 1);
       const maxFarms =
         player.age === 'Founding Age' ? 4 :
         player.age === 'Kingdom Age' ? 6 :
         (diffTier === 'toughest' ? 12 : diffTier === 'tough' ? 10 : 8);
       const maxTowers =
+        player.age === 'Founding Age' ? 0 :
         diffTier === 'toughest' ? 8 :
         diffTier === 'tough' ? 6 :
         diffTier === 'standard' ? 4 : 2;
+      const maxMarkets = player.age === 'Founding Age' ? 0 : 1;
 
-      if (barracksCount < maxBarracks && player.resources.wood >= 120 && player.resources.stone >= 30) {
+      const tryBuild = (type: BuildingType, bypassReserve: boolean = false): boolean => {
+        const effCost = this.getEffectiveBuildingCost(player, type);
+        if (!canSpendWithReserve(effCost, 0, bypassReserve)) return false;
         const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('barracks', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'barracks',
-              position: spot
-            });
-          }
-        }
-      } else if (!hasResearch && player.resources.wood >= 120 && player.resources.stone >= 60) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('research_hall', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'research_hall',
-              position: spot
-            });
-          }
-        }
-      } else if (archeryCount < maxArchery && player.resources.wood >= 140 && player.resources.stone >= 40 && player.resources.metal >= 20) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('archery_range', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'archery_range',
-              position: spot
-            });
-          }
-        }
-      } else if (stableCount < maxStables && player.resources.wood >= 150 && player.resources.stone >= 50 && player.resources.metal >= 40) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('stable', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'stable',
-              position: spot
-            });
-          }
-        }
-      } else if (workshopCount < maxWorkshops && player.resources.wood >= 200 && player.resources.stone >= 100 && player.resources.metal >= 80) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('workshop', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'workshop',
-              position: spot
-            });
-          }
-        }
-      } else if (fortCount < maxForts && player.resources.wood >= 180 && player.resources.stone >= 350 && player.resources.metal >= 100 && player.resources.knowledge >= 20) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('fort', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'fort',
-              position: spot
-            });
-          }
-        }
-      } else if (farmCount < maxFarms && player.resources.wood >= 75) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('farm', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'farm',
-              position: spot
-            });
-          }
-        }
-      } else if (towerCount < maxTowers && player.resources.stone >= 100 && player.resources.wood >= 60) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('watchtower', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'watchtower',
-              position: spot
-            });
-          }
-        }
-      } else if (lumberCampCount < 2 && player.resources.wood >= 80) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('lumber_camp', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'lumber_camp',
-              position: spot
-            });
-          }
-        }
-      } else if (miningCampCount < 2 && player.resources.wood >= 100) {
-        const builder = getBuilderWorker();
-        if (builder) {
-          const spot = this.findBuildingPlacementSpot('mining_camp', basePos.x, basePos.y);
-          if (spot) {
-            this.processCommand(player.id, {
-              type: 'BUILD',
-              unitIds: [builder.id],
-              buildingType: 'mining_camp',
-              position: spot
-            });
-          }
-        }
+        if (!builder) return false;
+        const spot = this.findBuildingPlacementSpot(type, basePos.x, basePos.y);
+        if (!spot) return false;
+        return this.processCommand(player.id, {
+          type: 'BUILD',
+          unitIds: [builder.id],
+          buildingType: type,
+          position: spot
+        });
+      };
+
+      const needsQuarry = quarryCount < 1 && Array.from(this.resourceNodes.values()).some(
+        n => n.type === 'stone' && n.amount > 0 && Math.hypot(n.x - basePos.x, n.y - basePos.y) > 10
+      );
+
+      if (barracksCount < maxBarracks && tryBuild('barracks')) {
+        // built barracks
+      } else if (!hasResearch && tryBuild('research_hall', true)) {
+        // built research academy (essential for knowledge & age-up)
+      } else if (marketCount < maxMarkets && tryBuild('market')) {
+        // built market
+      } else if (archeryCount < maxArchery && tryBuild('archery_range')) {
+        // built archery range
+      } else if (stableCount < maxStables && tryBuild('stable')) {
+        // built stable
+      } else if (workshopCount < maxWorkshops && tryBuild('workshop')) {
+        // built workshop
+      } else if (fortCount < maxForts && tryBuild('fort')) {
+        // built fort
+      } else if (farmCount < maxFarms && tryBuild('farm')) {
+        // built farm
+      } else if (towerCount < maxTowers && tryBuild('watchtower')) {
+        // built watchtower
+      } else if (lumberCampCount < 2 && tryBuild('lumber_camp')) {
+        // built lumber camp
+      } else if (needsQuarry && tryBuild('quarry')) {
+        // built stone quarry
+      } else if (miningCampCount < 2 && tryBuild('mining_camp')) {
+        // built mining camp
       }
 
       // -------------------------------------------------------------
       // 8. INTELLIGENT WORKER GATHERING (NEVER IDLE, SUSTAINED FOOD)
       // -------------------------------------------------------------
+      // Cap idle worker assignments per AI tick so large idle swarms never spike frame time
       const idleWorkers = workers.filter(w => w.state === 'idle');
-      for (const worker of idleWorkers) {
+      const maxIdleAssignPerTick = 6;
+      for (let wi = 0; wi < idleWorkers.length && wi < maxIdleAssignPerTick; wi++) {
+        const worker = idleWorkers[wi];
         const assigned = this.assignWorkerToBestJob(worker);
         if (!assigned) {
           // Fallback: nearest resource node anywhere
@@ -3313,13 +3671,7 @@ export class SimulationEngine {
           const reqAgeIdx = ages.indexOf(tdef.requiredAge);
           if (reqAgeIdx > playerAgeIdx) continue;
           if (tdef.prerequisites && !tdef.prerequisites.every(p => player.researchedTechs.includes(p))) continue;
-          if (
-            player.resources.food >= tdef.cost.food &&
-            player.resources.wood >= tdef.cost.wood &&
-            player.resources.stone >= tdef.cost.stone &&
-            player.resources.metal >= tdef.cost.metal &&
-            player.resources.knowledge >= tdef.cost.knowledge
-          ) {
+          if (canSpendWithReserve(tdef.cost, 0, false)) {
             this.processCommand(player.id, {
               type: 'RESEARCH_TECH',
               buildingId: researchBldg.id,
@@ -3338,8 +3690,9 @@ export class SimulationEngine {
 
       const barracksList = myBuildings.filter(b => b.type === 'barracks' && b.isConstructed && b.productionQueue.length < 2);
       for (const b of barracksList) {
-        if (player.population < player.maxPopulation && player.resources.food >= 60 && player.resources.wood >= 25) {
-          const unitTypeToTrain = Math.random() < 0.5 ? 'basic_infantry' : 'spearman';
+        const unitTypeToTrain: UnitType = this.prng.next() < 0.5 ? 'basic_infantry' : 'spearman';
+        const udef = UNIT_DEFINITIONS[unitTypeToTrain];
+        if (canSpendWithReserve(udef.cost, udef.populationCost, military.length < 3)) {
           this.processCommand(player.id, {
             type: 'TRAIN_UNIT',
             buildingId: b.id,
@@ -3348,9 +3701,24 @@ export class SimulationEngine {
         }
       }
 
+      const marketList = myBuildings.filter(b => b.type === 'market' && b.isConstructed && b.productionQueue.length < 1);
+      if (marketList.length > 0 && operationalTCs.length > 0) {
+        const cartCount = myUnits.filter(u => u.type === 'trade_cart').length +
+          myBuildings.reduce((s, b) => s + b.productionQueue.filter(q => q.itemType === 'trade_cart').length, 0);
+        const cartDef = UNIT_DEFINITIONS.trade_cart;
+        if (cartCount < 2 && canSpendWithReserve(cartDef.cost, cartDef.populationCost)) {
+          this.processCommand(player.id, {
+            type: 'TRAIN_UNIT',
+            buildingId: marketList[0].id,
+            unitType: 'trade_cart'
+          });
+        }
+      }
+
       const archeryList = myBuildings.filter(b => b.type === 'archery_range' && b.isConstructed && b.productionQueue.length < 2);
       for (const b of archeryList) {
-        if (player.population < player.maxPopulation && player.resources.food >= 40 && player.resources.wood >= 60) {
+        const udef = UNIT_DEFINITIONS.ranged_infantry;
+        if (canSpendWithReserve(udef.cost, udef.populationCost)) {
           this.processCommand(player.id, {
             type: 'TRAIN_UNIT',
             buildingId: b.id,
@@ -3361,7 +3729,8 @@ export class SimulationEngine {
 
       const stableList = myBuildings.filter(b => b.type === 'stable' && b.isConstructed && b.productionQueue.length < 2);
       for (const b of stableList) {
-        if (player.population + 2 <= player.maxPopulation && player.resources.food >= 80 && player.resources.metal >= 60) {
+        const udef = UNIT_DEFINITIONS.cavalry;
+        if (canSpendWithReserve(udef.cost, udef.populationCost)) {
           this.processCommand(player.id, {
             type: 'TRAIN_UNIT',
             buildingId: b.id,
@@ -3372,7 +3741,8 @@ export class SimulationEngine {
 
       const workshopList = myBuildings.filter(b => b.type === 'workshop' && b.isConstructed && b.productionQueue.length < 2);
       for (const b of workshopList) {
-        if (player.population + 3 <= player.maxPopulation && player.resources.wood >= 140 && player.resources.metal >= 90) {
+        const udef = UNIT_DEFINITIONS.siege_unit;
+        if (canSpendWithReserve(udef.cost, udef.populationCost)) {
           this.processCommand(player.id, {
             type: 'TRAIN_UNIT',
             buildingId: b.id,
@@ -3396,7 +3766,8 @@ export class SimulationEngine {
           diffTier === 'tough' ? 3 :
           diffTier === 'standard' ? 2 : 1;
 
-        if (totalDragons < targetDragons && player.population + 4 <= player.maxPopulation) {
+        const dragonDef = UNIT_DEFINITIONS.dragon;
+        if (totalDragons < targetDragons && canSpendWithReserve(dragonDef.cost, dragonDef.populationCost)) {
           // Check Forts first, then Town Centres
           const dragonProducers = [
             ...fortList,
@@ -3404,33 +3775,45 @@ export class SimulationEngine {
           ];
 
           for (const prodBldg of dragonProducers) {
-            if (
-              player.resources.food >= 150 &&
-              player.resources.wood >= 40 &&
-              player.resources.metal >= 120 &&
-              player.resources.knowledge >= 60
-            ) {
-              this.processCommand(player.id, {
-                type: 'TRAIN_UNIT',
-                buildingId: prodBldg.id,
-                unitType: 'dragon'
-              });
-              break;
-            }
+            this.processCommand(player.id, {
+              type: 'TRAIN_UNIT',
+              buildingId: prodBldg.id,
+              unitType: 'dragon'
+            });
+            break;
           }
         }
       }
 
-      // Train Royal Guards at Fort in Kingdom Age or if dragon requirements aren't met
-      for (const b of fortList) {
-        if (b.productionQueue.length < 2 && player.population + 2 <= player.maxPopulation) {
-          if (player.resources.food >= 120 && player.resources.metal >= 120) {
+      // Train Royal Guards at Fort in Imperial/Industrial Age
+      const advDef = UNIT_DEFINITIONS.advanced_unit;
+      if (player.age === 'Imperial Age' || player.age === 'Industrial Age') {
+        for (const b of fortList) {
+          if (b.productionQueue.length < 2 && canSpendWithReserve(advDef.cost, advDef.populationCost)) {
             this.processCommand(player.id, {
               type: 'TRAIN_UNIT',
               buildingId: b.id,
               unitType: 'advanced_unit'
             });
           }
+        }
+      }
+
+      // Ensure AI replaces lost scout if it hasn't discovered an enemy base yet
+      const discovered = this.teamDiscoveredEntities.get(player.team) || new Set<string>();
+      const hasDiscoveredEnemyBase = Array.from(discovered).some(id => {
+        const eb = this.buildings.get(id);
+        return eb && eb.team !== player.team && eb.hp > 0;
+      });
+      if (!hasDiscoveredEnemyBase && scouts.length === 0) {
+        const queuedScouts = myBuildings.reduce((s, b) => s + b.productionQueue.filter(q => q.itemType === 'scout').length, 0);
+        const scoutDef = UNIT_DEFINITIONS.scout;
+        if (queuedScouts === 0 && operationalTCs.length > 0 && canSpendWithReserve(scoutDef.cost, scoutDef.populationCost, true)) {
+          this.processCommand(player.id, {
+            type: 'TRAIN_UNIT',
+            buildingId: operationalTCs[0].id,
+            unitType: 'scout'
+          });
         }
       }
 
@@ -3445,8 +3828,8 @@ export class SimulationEngine {
               target
             });
           } else {
-            const rx = Math.floor(Math.random() * (this.mapData.width - 10) + 5);
-            const ry = Math.floor(Math.random() * (this.mapData.height - 10) + 5);
+            const rx = Math.floor(this.prng.next() * (this.mapData.width - 10) + 5);
+            const ry = Math.floor(this.prng.next() * (this.mapData.height - 10) + 5);
             const walkable = this.pathfinder.findNearestWalkable(rx, ry, 12);
             if (walkable) {
               this.processCommand(player.id, {
@@ -3526,7 +3909,7 @@ export class SimulationEngine {
         state.lastAllyHelpTick = this.currentTick;
       } else if (state.currentTactic === 'defend') {
         // Threats eliminated! If we have sufficient forces, launch an immediate counter-offensive!
-        if (military.length >= (player.aiDifficulty === 'hard' ? 4 : 5)) {
+        if (military.length >= (diffTier === 'tough' || diffTier === 'toughest' ? 4 : 5)) {
           state.currentTactic = 'counter';
           state.assignedTargetId = undefined;
         } else {
@@ -3535,14 +3918,14 @@ export class SimulationEngine {
         }
       }
 
-      // C. Cavalry Harass Raids (Medium & Hard AI)
+      // C. Cavalry Harass Raids (Standard, Tough, Toughest AI — only targets discovered enemy workers!)
       if (state.currentTactic === 'amassing' && diffTier !== 'easy' && state.harassUnitIds.length === 0) {
         const harassCooldown = diffTier === 'toughest' ? 350 : diffTier === 'tough' ? 600 : 1000;
         if (this.currentTick - state.lastHarassTick >= harassCooldown) {
           const cavUnits = military.filter(u => u.type === 'cavalry' && !state.harassUnitIds.includes(u.id));
           if (cavUnits.length >= 1) {
             const enemyWorkers = Array.from(this.units.values()).filter(
-              u => u.team !== player.team && u.type === 'worker' && u.state !== 'dead'
+              u => u.team !== player.team && u.type === 'worker' && u.state !== 'dead' && discovered.has(u.id)
             );
             if (enemyWorkers.length > 0) {
               let closestW = enemyWorkers[0];
@@ -3595,7 +3978,7 @@ export class SimulationEngine {
       // D. Amassing & Wave Launch Transition
       const mainMilitary = military.filter(m => !state.harassUnitIds.includes(m.id));
       const waveThreshold = diffTier === 'toughest' ? 4 : diffTier === 'tough' ? 5 : diffTier === 'standard' ? 7 : 10;
-      const minTimerThreshold = diffTier === 'toughest' ? 5 : diffTier === 'tough' ? 4 : diffTier === 'standard' ? 3 : 2;
+      const minTimerThreshold = diffTier === 'toughest' ? 3 : diffTier === 'tough' ? 4 : diffTier === 'standard' ? 5 : 6;
 
       if (state.currentTactic === 'amassing') {
         // Move idle units to rally point if far from staging area
@@ -3625,10 +4008,11 @@ export class SimulationEngine {
         }
       }
 
-      // E. Assault & Counter-Offensive Execution
+      // E. Assault & Counter-Offensive Execution (respects discovered-entity fog-of-war)
       if (state.currentTactic === 'assault' || state.currentTactic === 'counter') {
         if (mainMilitary.length < 2) {
           state.currentTactic = 'retreat';
+          state.retreatEnteredTick = this.currentTick;
           state.assignedTargetId = undefined;
         } else {
           let target: UnitData | BuildingData | null = null;
@@ -3658,11 +4042,11 @@ export class SimulationEngine {
               if (target) break;
             }
 
-            // Priority 2: Enemy Defensive Towers or Forts
+            // Priority 2: Discovered Enemy Defensive Towers or Forts
             if (!target) {
               let minDefDist = Infinity;
               for (const eb of this.buildings.values()) {
-                if (eb.team !== player.team && eb.hp > 0 && (eb.type === 'watchtower' || eb.type === 'fort')) {
+                if (eb.team !== player.team && eb.hp > 0 && discovered.has(eb.id) && (eb.type === 'watchtower' || eb.type === 'fort')) {
                   const d = Math.hypot(eb.x - basePos.x, eb.y - basePos.y);
                   if (d < minDefDist) {
                     minDefDist = d;
@@ -3673,11 +4057,11 @@ export class SimulationEngine {
               }
             }
 
-            // Priority 3: Enemy Town Centre
+            // Priority 3: Discovered Enemy Town Centre
             if (!target) {
               let minTcDist = Infinity;
               for (const eb of this.buildings.values()) {
-                if (eb.team !== player.team && eb.hp > 0 && eb.type === 'town_centre') {
+                if (eb.team !== player.team && eb.hp > 0 && discovered.has(eb.id) && eb.type === 'town_centre') {
                   const d = Math.hypot(eb.x - basePos.x, eb.y - basePos.y);
                   if (d < minTcDist) {
                     minTcDist = d;
@@ -3688,11 +4072,11 @@ export class SimulationEngine {
               }
             }
 
-            // Priority 4: Enemy Military Buildings
+            // Priority 4: Discovered Enemy Military Buildings
             if (!target) {
               let minMilDist = Infinity;
               for (const eb of this.buildings.values()) {
-                if (eb.team !== player.team && eb.hp > 0 && ['barracks', 'archery_range', 'stable', 'workshop'].includes(eb.type)) {
+                if (eb.team !== player.team && eb.hp > 0 && discovered.has(eb.id) && ['barracks', 'archery_range', 'stable', 'workshop'].includes(eb.type)) {
                   const d = Math.hypot(eb.x - basePos.x, eb.y - basePos.y);
                   if (d < minMilDist) {
                     minMilDist = d;
@@ -3703,11 +4087,11 @@ export class SimulationEngine {
               }
             }
 
-            // Priority 5: Any other enemy building
+            // Priority 5: Any other discovered enemy building
             if (!target) {
               let minBldgDist = Infinity;
               for (const eb of this.buildings.values()) {
-                if (eb.team !== player.team && eb.hp > 0) {
+                if (eb.team !== player.team && eb.hp > 0 && discovered.has(eb.id)) {
                   const d = Math.hypot(eb.x - basePos.x, eb.y - basePos.y);
                   if (d < minBldgDist) {
                     minBldgDist = d;
@@ -3718,11 +4102,11 @@ export class SimulationEngine {
               }
             }
 
-            // Priority 6: Any enemy unit
+            // Priority 6: Any discovered enemy unit
             if (!target) {
               let minUnitDist = Infinity;
               for (const eu of this.units.values()) {
-                if (eu.team !== player.team && eu.state !== 'dead') {
+                if (eu.team !== player.team && eu.state !== 'dead' && discovered.has(eu.id)) {
                   const d = Math.hypot(eu.x - basePos.x, eu.y - basePos.y);
                   if (d < minUnitDist) {
                     minUnitDist = d;
@@ -3760,8 +4144,22 @@ export class SimulationEngine {
               });
             }
           } else {
-            state.currentTactic = 'amassing';
-            state.assignedTargetId = undefined;
+            // No discovered enemy target yet: send main army to explore unexplored spawn sectors legitimately
+            const grid = this.teamExploredGrids.get(player.team);
+            const unexploredSpawn = this.mapData.startPositions.find(sp => grid && grid[sp.y * this.mapData.width + sp.x] === 0);
+            if (unexploredSpawn) {
+              const idleArmy = mainMilitary.filter(m => m.state === 'idle');
+              if (idleArmy.length > 0) {
+                this.processCommand(player.id, {
+                  type: 'MOVE',
+                  unitIds: idleArmy.map(m => m.id),
+                  target: { x: unexploredSpawn.x, y: unexploredSpawn.y }
+                });
+              }
+            } else {
+              state.currentTactic = 'amassing';
+              state.assignedTargetId = undefined;
+            }
           }
         }
       }
@@ -3794,8 +4192,10 @@ export class SimulationEngine {
           });
         }
         const nearRally = mainMilitary.filter(m => Math.hypot(m.x - state.rallyPoint.x, m.y - state.rallyPoint.y) <= 6);
-        if (nearRally.length >= 3 || mainMilitary.length === 0) {
+        const retreatTimedOut = state.retreatEnteredTick !== undefined && this.currentTick - state.retreatEnteredTick >= 200;
+        if (mainMilitary.length === 0 || nearRally.length >= mainMilitary.length || retreatTimedOut) {
           state.currentTactic = 'amassing';
+          state.retreatEnteredTick = undefined;
         }
       }
     }
@@ -3931,9 +4331,9 @@ export class SimulationEngine {
     return candidates[0].spot;
   }
 
-  public checkVictoryConditions(): void {
+  public checkVictoryConditions(force: boolean = false): void {
     if (this.isGameOver) return;
-    if (this.currentTick < 20) return;
+    if (!force && this.currentTick < 20) return;
 
     const activeTeams = new Set<number>();
     for (const player of this.players.values()) {
@@ -3944,23 +4344,19 @@ export class SimulationEngine {
 
       const hasTC = myBuildings.some(b => b.type === 'town_centre' && b.isConstructed);
       const hasWorkers = myUnits.some(u => u.type === 'worker');
+      const hasRebuildingTC = myBuildings.some(b => b.type === 'town_centre' && !b.isConstructed && b.hp > 0) && hasWorkers;
       const hasMilitaryBldg = myBuildings.some(b =>
         b.isConstructed && ['barracks', 'archery_range', 'stable', 'workshop', 'fort'].includes(b.type)
       );
-      const combatUnits = myUnits.filter(u => u.type !== 'worker' && u.type !== 'scout');
+      const combatUnits = myUnits.filter(u => u.type !== 'worker' && u.type !== 'scout' && u.type !== 'trade_cart');
 
-      // Elimination condition:
-      // 1. Total wipeout: no buildings and no units
-      // 2. All buildings destroyed AND (no workers OR combat units <= 1)
-      // 3. No Town Centre AND no workers AND combat units <= 1 (cannot rebuild, expand, or fight)
-      // 4. No Town Centre AND no operational military buildings AND combat units <= 1 (military & civic base eradicated)
-      // 5. No Town Centre AND no buildings left at all
+      // Elimination condition: keeps players alive while actively rebuilding a TC foundation with workers!
       const isEliminated =
         (myBuildings.length === 0 && (myUnits.length === 0 || !hasWorkers || combatUnits.length <= 1)) ||
-        (!hasTC && !hasMilitaryBldg && combatUnits.length <= 1) ||
-        (!hasTC && !hasWorkers && combatUnits.length <= 1) ||
-        (!hasTC && myBuildings.length === 0) ||
-        (!hasTC && myUnits.length === 0);
+        (!hasTC && !hasRebuildingTC && !hasMilitaryBldg && combatUnits.length <= 1) ||
+        (!hasTC && !hasRebuildingTC && !hasWorkers && combatUnits.length <= 1) ||
+        (!hasTC && !hasRebuildingTC && myBuildings.length === 0) ||
+        (!hasTC && !hasRebuildingTC && myUnits.length === 0);
 
       if (isEliminated) {
         player.isDefeated = true;
@@ -3978,9 +4374,8 @@ export class SimulationEngine {
 
         // Clean up remaining stray units (such as distant scouts or isolated workers in fog of war)
         for (const u of myUnits) {
-          u.state = 'dead';
-          u.hp = 0;
           this.pendingEvents.push({ type: 'UNIT_DIED', unitId: u.id });
+          this.removeDeadUnit(u.id);
         }
 
         // Emit PLAYER_DEFEATED event
@@ -3995,31 +4390,106 @@ export class SimulationEngine {
       }
     }
 
+    // 1. Conquest / Elimination check
     if (activeTeams.size <= 1) {
       this.isGameOver = true;
       this.winnerTeam = activeTeams.size === 1 ? Array.from(activeTeams)[0] : 1;
       this.victoryReason = 'Conquest: All adversary bases and forces eliminated!';
-
+      this.updatePlayerScores();
       for (const p of this.players.values()) {
         p.isVictorious = p.team === this.winnerTeam;
       }
-
       this.pendingEvents.push({
         type: 'GAME_OVER',
         winnerTeam: this.winnerTeam,
         reason: this.victoryReason
       });
+      return;
+    }
+
+    // 2. Technology Victory: Industrial Age + all technologies researched
+    if (this.settings.victoryCondition === 'technology') {
+      const allTechIds = Object.keys(TECHNOLOGIES);
+      for (const player of this.players.values()) {
+        if (!player.isDefeated && player.age === 'Industrial Age' && allTechIds.every(tid => player.researchedTechs.includes(tid))) {
+          this.isGameOver = true;
+          this.winnerTeam = player.team;
+          this.victoryReason = `Technology Victory: ${player.name} mastered the Industrial Age and all technologies!`;
+          this.updatePlayerScores();
+          for (const p of this.players.values()) {
+            p.isVictorious = p.team === this.winnerTeam;
+          }
+          this.pendingEvents.push({
+            type: 'GAME_OVER',
+            winnerTeam: this.winnerTeam,
+            reason: this.victoryReason
+          });
+          return;
+        }
+      }
+    }
+
+    // 3. Territorial Victory: >= 70% of claimable land tiles controlled by one team
+    if (this.settings.victoryCondition === 'territorial' && this.totalLandTiles > 0) {
+      const teamCounts = new Map<number, number>();
+      for (let i = 0; i < this.mapData.tiles.length; i++) {
+        const t = this.mapData.tiles[i];
+        if (t.terrain !== 'water' && t.terrain !== 'mountain' && t.territoryTeam) {
+          teamCounts.set(t.territoryTeam, (teamCounts.get(t.territoryTeam) || 0) + 1);
+        }
+      }
+      for (const [team, count] of teamCounts) {
+        if (count / this.totalLandTiles >= 0.70) {
+          this.isGameOver = true;
+          this.winnerTeam = team;
+          this.victoryReason = `Territorial Victory: Team ${team} controls ${Math.round((count / this.totalLandTiles) * 100)}% of the realm!`;
+          this.updatePlayerScores();
+          for (const p of this.players.values()) {
+            p.isVictorious = p.team === this.winnerTeam;
+          }
+          this.pendingEvents.push({
+            type: 'GAME_OVER',
+            winnerTeam: this.winnerTeam,
+            reason: this.victoryReason
+          });
+          return;
+        }
+      }
     }
   }
 
-  // Generates authoritative state snapshot for network broadcasting or client rendering
-  public getSnapshot(): ServerSnapshot {
-    const events = [...this.pendingEvents];
+  public drainTickSnapshotData(): {
+    events: GameEvent[];
+    clearedWoodTiles: [number, number][];
+    territoryDelta: [number, number, number][];
+  } {
+    const events = this.pendingEvents;
     this.pendingEvents = [];
+    const clearedWoodTiles = this.clearedWoodTiles;
+    this.clearedWoodTiles = [];
+    const territoryDelta = this.pendingTerritoryDelta;
+    this.pendingTerritoryDelta = [];
+    return { events, clearedWoodTiles, territoryDelta };
+  }
+
+  private stripUnitForSnapshot(u: UnitData): UnitData {
+    const copy: UnitData = { ...u };
+    delete copy.path;
+    return copy;
+  }
+
+  // Generates authoritative state snapshot for single-player / replay / tests (dead units removed, path stripped)
+  public getSnapshot(): ServerSnapshot {
+    const { events, clearedWoodTiles, territoryDelta } = this.drainTickSnapshotData();
+
+    const units: UnitData[] = [];
+    for (const u of this.units.values()) {
+      if (u.state !== 'dead') units.push(this.stripUnitForSnapshot(u));
+    }
 
     return {
       tick: this.currentTick,
-      units: Array.from(this.units.values()).map(u => ({ ...u })),
+      units,
       buildings: Array.from(this.buildings.values()).map(b => ({
         ...b,
         productionQueue: b.productionQueue.map(q => ({ ...q }))
@@ -4028,9 +4498,127 @@ export class SimulationEngine {
       players: Array.from(this.players.values()).map(p => ({
         ...p,
         resources: { ...p.resources },
+        researchedTechs: [...p.researchedTechs],
         stats: { ...p.stats, resourcesGathered: { ...p.stats.resourcesGathered } }
       })),
+      clearedWoodTiles: clearedWoodTiles.length > 0 ? clearedWoodTiles : undefined,
+      territoryDelta: territoryDelta.length > 0 ? territoryDelta : undefined,
       events
+    };
+  }
+
+  // Generates fog-of-war filtered, economy-redacted snapshot for a specific multiplayer team
+  public getTeamSnapshot(
+    team: number,
+    drained: { events: GameEvent[]; clearedWoodTiles: [number, number][]; territoryDelta: [number, number, number][] },
+    fullTerritory: boolean = false
+  ): ServerSnapshot {
+    const w = this.mapData.width;
+    const h = this.mapData.height;
+    const exploredGrid = this.teamExploredGrids.get(team);
+
+    // Collect active vision circles for this team
+    const visionCircles: { x: number; y: number; r2: number }[] = [];
+    for (const u of this.units.values()) {
+      if (u.team === team && u.state !== 'dead') {
+        const owner = this.players.get(u.ownerId);
+        const r = (UNIT_DEFINITIONS[u.type]?.visionRange || 8) + this.getVisionBonus(owner);
+        visionCircles.push({ x: u.x, y: u.y, r2: r * r });
+      }
+    }
+    for (const b of this.buildings.values()) {
+      if (b.team === team && b.hp > 0) {
+        const owner = this.players.get(b.ownerId);
+        const baseR = b.isConstructed ? ((BUILDING_DEFINITIONS[b.type] as any)?.visionRange || 10) : 3;
+        const r = baseR + (b.isConstructed ? this.getVisionBonus(owner) : 0);
+        visionCircles.push({ x: b.x + b.width / 2, y: b.y + b.height / 2, r2: r * r });
+      }
+    }
+
+    const isVisiblePoint = (x: number, y: number): boolean => {
+      for (let i = 0; i < visionCircles.length; i++) {
+        const c = visionCircles[i];
+        const dx = x - c.x;
+        const dy = y - c.y;
+        if (dx * dx + dy * dy <= c.r2) return true;
+      }
+      return false;
+    };
+
+    const visibleUnitIds = new Set<string>();
+    const units: UnitData[] = [];
+    for (const u of this.units.values()) {
+      if (u.state === 'dead') continue;
+      if (u.team === team || isVisiblePoint(u.x, u.y)) {
+        visibleUnitIds.add(u.id);
+        units.push(this.stripUnitForSnapshot(u));
+      }
+    }
+
+    const visibleBldgIds = new Set<string>();
+    const buildings: BuildingData[] = [];
+    for (const b of this.buildings.values()) {
+      if (b.hp <= 0) continue;
+      const cx = Math.min(w - 1, Math.max(0, Math.floor(b.x + b.width / 2)));
+      const cy = Math.min(h - 1, Math.max(0, Math.floor(b.y + b.height / 2)));
+      const isExplored = exploredGrid ? exploredGrid[cy * w + cx] === 1 : true;
+      if (b.team === team || isExplored) {
+        visibleBldgIds.add(b.id);
+        buildings.push({
+          ...b,
+          productionQueue: b.team === team ? b.productionQueue.map(q => ({ ...q })) : []
+        });
+      }
+    }
+
+    const players: PlayerState[] = Array.from(this.players.values()).map(p => {
+      if (p.team === team || this.isGameOver) {
+        return {
+          ...p,
+          resources: { ...p.resources },
+          researchedTechs: [...p.researchedTechs],
+          stats: { ...p.stats, resourcesGathered: { ...p.stats.resourcesGathered } }
+        };
+      }
+      // Redact opponent private economy, tech tree, and resource counters
+      return {
+        ...p,
+        resources: { food: 0, wood: 0, stone: 0, metal: 0, knowledge: 0 },
+        researchedTechs: [],
+        isRedacted: true,
+        stats: {
+          score: p.stats.score,
+          enemiesDefeated: p.stats.enemiesDefeated,
+          buildingsConstructed: 0,
+          technologiesResearched: 0,
+          resourcesGathered: { food: 0, wood: 0, stone: 0, metal: 0, knowledge: 0 }
+        }
+      };
+    });
+
+    const filteredEvents = drained.events.filter(ev => {
+      if (ev.type === 'ATTACK_HIT') {
+        return visibleUnitIds.has(ev.attackerId) || visibleUnitIds.has(ev.targetId) ||
+          visibleBldgIds.has(ev.attackerId) || visibleBldgIds.has(ev.targetId);
+      }
+      if (ev.type === 'TRADE_COMPLETED') {
+        const owner = this.players.get(ev.ownerId);
+        return owner?.team === team;
+      }
+      return true;
+    });
+
+    return {
+      tick: this.currentTick,
+      units,
+      buildings,
+      resourceNodes: Array.from(this.resourceNodes.values()).map(r => ({ ...r })),
+      players,
+      territoryGrid: fullTerritory ? Array.from(this.prevTerritoryTeam) : undefined,
+      territoryDelta: !fullTerritory && drained.territoryDelta.length > 0 ? drained.territoryDelta : undefined,
+      clearedWoodTiles: drained.clearedWoodTiles.length > 0 ? drained.clearedWoodTiles : undefined,
+      isFogFiltered: true,
+      events: filteredEvents
     };
   }
 
@@ -4054,7 +4642,7 @@ export class SimulationEngine {
     if (parts[0] === 'help' || (parts[0] === 'cheat' && parts[1] === 'help')) {
       return {
         success: true,
-        message: 'Cheats: cheat resource all [amt], cheat age [advance|1-4], cheat reveal, cheat victory, cheat pop, cheat tech all, cheat heal'
+        message: 'Cheats: cheat resource all [amt], cheat age [advance|1-4], cheat reveal, cheat victory, cheat defeat, cheat pop [amt], cheat tech all, cheat heal'
       };
     }
 
@@ -4067,11 +4655,20 @@ export class SimulationEngine {
     // cheat resource ... or cheat resources ...
     if (sub === 'resource' || sub === 'resources') {
       const target = parts[2];
-      const amtArg = parts[3] ? parseInt(parts[3], 10) : undefined;
       const defaultAmount = 10000;
+      const parseNonNegativeInt = (raw: string | undefined): number | null => {
+        if (raw === undefined) return defaultAmount;
+        if (!/^-?\d+$/.test(raw)) return null;
+        const val = parseInt(raw, 10);
+        if (!Number.isFinite(val) || val < 0) return null;
+        return val;
+      };
 
       if (!target || target === 'all') {
-        const amount = (parts[2] && !isNaN(parseInt(parts[2], 10))) ? parseInt(parts[2], 10) : (amtArg || defaultAmount);
+        const amount = target === 'all' ? parseNonNegativeInt(parts[3]) : defaultAmount;
+        if (amount === null) {
+          return { success: false, message: 'Resource amount must be a non-negative integer.' };
+        }
         player.resources.food += amount;
         player.resources.wood += amount;
         player.resources.stone += amount;
@@ -4082,13 +4679,16 @@ export class SimulationEngine {
 
       const validTypes: ResourceType[] = ['food', 'wood', 'stone', 'metal', 'knowledge'];
       if (validTypes.includes(target as ResourceType)) {
-        const amount = amtArg || defaultAmount;
+        const amount = parseNonNegativeInt(parts[3]);
+        if (amount === null) {
+          return { success: false, message: 'Resource amount must be a non-negative integer.' };
+        }
         player.resources[target as ResourceType] += amount;
         return { success: true, message: `Granted +${amount.toLocaleString()} ${target}!` };
       }
 
-      const parsedNum = parseInt(target, 10);
-      if (!isNaN(parsedNum)) {
+      const parsedNum = parseNonNegativeInt(target);
+      if (parsedNum !== null) {
         player.resources.food += parsedNum;
         player.resources.wood += parsedNum;
         player.resources.stone += parsedNum;
@@ -4097,7 +4697,7 @@ export class SimulationEngine {
         return { success: true, message: `Granted +${parsedNum.toLocaleString()} to all resources!` };
       }
 
-      return { success: false, message: `Unknown resource type "${target}". Valid: food, wood, stone, metal, knowledge, all.` };
+      return { success: false, message: `Invalid resource option "${target}". Valid: food, wood, stone, metal, knowledge, all (non-negative integer amount).` };
     }
 
     // cheat age [advance|1-4|founding|kingdom|imperial|industrial]
@@ -4163,6 +4763,23 @@ export class SimulationEngine {
       return { success: true, message: 'Victory declared for your nation!', effect: 'victory' };
     }
 
+    // cheat defeat / cheat lose
+    if (sub === 'defeat' || sub === 'lose' || sub === 'surrender') {
+      player.isDefeated = true;
+      for (const b of Array.from(this.buildings.values())) {
+        if (b.ownerId === player.id) this.destroyBuilding(b.id);
+      }
+      for (const u of Array.from(this.units.values())) {
+        if (u.ownerId === player.id) {
+          this.pendingEvents.push({ type: 'UNIT_DIED', unitId: u.id });
+          this.removeDeadUnit(u.id);
+        }
+      }
+      this.pendingEvents.push({ type: 'PLAYER_DEFEATED', playerId: player.id, playerName: player.name, team: player.team });
+      this.checkVictoryConditions(true);
+      return { success: true, message: 'Civilization surrendered.', effect: 'defeat' };
+    }
+
     // cheat pop / cheat population
     if (sub === 'pop' || sub === 'population') {
       const amt = parts[2] ? parseInt(parts[2], 10) : 200;
@@ -4170,29 +4787,41 @@ export class SimulationEngine {
       return { success: true, message: `Population capacity expanded to ${player.maxPopulation}!` };
     }
 
-    // cheat tech [all]
+    // cheat tech [all] (strictly idempotent!)
     if (sub === 'tech') {
       const techArg = parts[2];
       if (!techArg || techArg === 'all') {
+        const newlyAdded: string[] = [];
         for (const tid of Object.keys(TECHNOLOGIES)) {
           if (!player.researchedTechs.includes(tid)) {
             player.researchedTechs.push(tid);
+            player.stats.technologiesResearched++;
+            newlyAdded.push(tid);
             this.pendingEvents.push({ type: 'TECH_RESEARCHED', playerId: player.id, techId: tid });
           }
         }
-        for (const u of this.units.values()) {
-          if (u.ownerId === player.id && u.type === 'cavalry') {
-            u.maxHp = Math.round(u.maxHp * 1.25);
-            u.hp = Math.round(u.hp * 1.25);
+        if (newlyAdded.includes('urban_planning')) {
+          player.maxPopulation += TECHNOLOGIES.urban_planning.effects.maxPopBonus ?? 15;
+        }
+        if (newlyAdded.includes('barding_stirrups')) {
+          const bonus = 1 + (TECHNOLOGIES.barding_stirrups.effects.cavalryHpBonus ?? 0.25);
+          for (const u of this.units.values()) {
+            if (u.ownerId === player.id && u.type === 'cavalry') {
+              u.maxHp = Math.round(u.maxHp * bonus);
+              u.hp = Math.round(u.hp * bonus);
+            }
           }
         }
-        for (const b of this.buildings.values()) {
-          if (b.ownerId === player.id) {
-            b.maxHp = Math.round(b.maxHp * 1.25);
-            b.hp = Math.round(b.hp * 1.25);
+        if (newlyAdded.includes('masonry')) {
+          const bonus = 1 + (TECHNOLOGIES.masonry.effects.buildingHpBonus ?? 0.25);
+          for (const b of this.buildings.values()) {
+            if (b.ownerId === player.id) {
+              b.maxHp = Math.round(b.maxHp * bonus);
+              b.hp = Math.round(b.hp * bonus);
+            }
           }
         }
-        return { success: true, message: 'All civilization technologies unlocked!' };
+        return { success: true, message: newlyAdded.length > 0 ? `Unlocked ${newlyAdded.length} technologies!` : 'All civilization technologies are already unlocked!' };
       }
     }
 

@@ -6,7 +6,8 @@ import {
   UNIT_DEFINITIONS,
   BUILDING_DEFINITIONS,
   MatchReplayRecorder,
-  MatchReplayPlayer
+  MatchReplayPlayer,
+  UnitData
 } from '../packages/shared/src/index.js';
 
 describe('Map Generation & Pathfinding', () => {
@@ -160,13 +161,13 @@ describe('Simulation Engine Gameplay Rules', () => {
     }
     expect(sim.isGameOver).toBe(false);
 
+    // Verify p2 still has a living scout before TC destruction defeats p2 and cleans up stray units
+    const p2Scout = Array.from(sim.units.values()).find(u => u.ownerId === 'p2' && u.type === 'scout');
+    expect(p2Scout).toBeDefined();
+
     // Destroy enemy (p2) Town Centre
     const p2TC = Array.from(sim.buildings.values()).find(b => b.ownerId === 'p2' && b.type === 'town_centre')!;
     sim.destroyBuilding(p2TC.id);
-
-    // Notice p2 still has a scout or worker somewhere in the fog of war
-    const p2Scout = Array.from(sim.units.values()).find(u => u.ownerId === 'p2' && u.type === 'scout');
-    expect(p2Scout).toBeDefined();
 
     // With the enemy Town Centre and infrastructure destroyed and no military buildings/army,
     // p2 is conquered and game over triggers victory for Team 1!
@@ -286,11 +287,13 @@ describe('Simulation Engine Gameplay Rules', () => {
     p1.resources.metal = 500;
     p1.resources.knowledge = 200;
 
-    // Place and finish a Grand Fortress for p1
+    // Place and finish a Grand Fortress for p1 on clear open terrain
+    const p1TcForFort = Array.from(sim.buildings.values()).find(b => b.ownerId === 'p1' && b.type === 'town_centre')!;
+    const fortSpot = { x: p1TcForFort.x + 6, y: p1TcForFort.y + 6 };
     const built = sim.processCommand('p1', {
       type: 'BUILD',
       buildingType: 'fort',
-      position: { x: 10, y: 10 },
+      position: fortSpot,
       unitIds: []
     });
     expect(built).toBe(true);
@@ -350,6 +353,7 @@ describe('Simulation Engine Gameplay Rules', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
+      facingAngle: 0,
       carriedResourceAmount: 0
     });
 
@@ -414,7 +418,8 @@ describe('Simulation Engine Gameplay Rules', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
     sim.units.set(allySoldier2Id, {
       id: allySoldier2Id,
@@ -428,7 +433,8 @@ describe('Simulation Engine Gameplay Rules', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Spawn an enemy raiding unit near the Human Player's Town Centre (within 35 tiles)
@@ -445,7 +451,8 @@ describe('Simulation Engine Gameplay Rules', () => {
       state: 'idle',
       attackCooldown: 0,
       gatherCooldown: 0,
-      facingAngle: 0
+      facingAngle: 0,
+      carriedResourceAmount: 0
     });
 
     // Run AI update ticks (each AI cycle triggers every 10 ticks = 0.5s)
@@ -466,7 +473,7 @@ describe('Simulation Engine Gameplay Rules', () => {
   it('routes newly produced workers and troops to building checkpoints automatically', () => {
     const sim = new SimulationEngine(
       {
-        mapType: 'highland_plains',
+        mapType: 'highland_kingdom',
         mapSize: 48,
         seed: 42,
         victoryCondition: 'conquest',
@@ -504,6 +511,7 @@ describe('Simulation Engine Gameplay Rules', () => {
     // Queue worker in TC
     const initialUnitCount = sim.units.size;
     tc.productionQueue.push({
+      id: 'q_worker_test',
       itemType: 'worker',
       category: 'unit',
       progress: 99.0, // Almost done
@@ -544,6 +552,7 @@ describe('Simulation Engine Gameplay Rules', () => {
 
     const barracks = sim.buildings.get(barracksId)!;
     barracks.productionQueue.push({
+      id: 'q_inf_test',
       itemType: 'basic_infantry',
       category: 'unit',
       progress: 99.0,
@@ -570,7 +579,7 @@ describe('Simulation Engine Gameplay Rules', () => {
         mapSize: 60,
         seed: 123,
         victoryCondition: 'conquest',
-        startingResources: 'low',
+        startingResources: 'standard',
         sharedTeamEconomy: false,
         aiDifficulty: 'easy'
       },
@@ -924,7 +933,7 @@ describe('Industrial Age Instant Troop Spawning', () => {
   it('deploys army in tactical formation ranks on MOVE', () => {
     const sim = createTestSim();
     // Spawn a mix of frontline infantry, ranged archers, and cavalry
-    const soldier1 = {
+    const soldier1: UnitData = {
       id: 'test_infantry_1',
       type: 'basic_infantry' as const,
       ownerId: 'player_human',
@@ -939,7 +948,7 @@ describe('Industrial Age Instant Troop Spawning', () => {
       gatherCooldown: 0,
       facingAngle: 0
     };
-    const soldier2 = {
+    const soldier2: UnitData = {
       id: 'test_spear_1',
       type: 'spearman' as const,
       ownerId: 'player_human',
@@ -954,7 +963,7 @@ describe('Industrial Age Instant Troop Spawning', () => {
       gatherCooldown: 0,
       facingAngle: 0
     };
-    const archer = {
+    const archer: UnitData = {
       id: 'test_archer_1',
       type: 'ranged_infantry' as const,
       ownerId: 'player_human',
@@ -969,7 +978,7 @@ describe('Industrial Age Instant Troop Spawning', () => {
       gatherCooldown: 0,
       facingAngle: 0
     };
-    const scout = {
+    const scout: UnitData = {
       id: 'test_cavalry_1',
       type: 'cavalry' as const,
       ownerId: 'player_human',
@@ -1023,8 +1032,8 @@ describe('Industrial Age Instant Troop Spawning', () => {
       type: 'basic_infantry' as const,
       ownerId: 'player_human',
       team: 1,
-      x: 15,
-      y: 15,
+      x: 30,
+      y: 30,
       hp: 100,
       maxHp: 100,
       state: 'idle' as const,
@@ -1033,19 +1042,19 @@ describe('Industrial Age Instant Troop Spawning', () => {
       gatherCooldown: 0,
       facingAngle: 0,
       stance: 'stand_ground' as const,
-      guardX: 15,
-      guardY: 15
+      guardX: 30,
+      guardY: 30
     };
     sim.units.set(guard.id, guard);
 
-    // Enemy is 4 tiles away (well within vision 8.0, but beyond melee reach 1.2)
+    // Enemy is 4 tiles away in open field (well within vision 8.0, beyond melee reach 1.2)
     const enemy = {
       id: 'distant_enemy',
       type: 'basic_infantry' as const,
       ownerId: 'player_ai',
       team: 2,
-      x: 19,
-      y: 15,
+      x: 34,
+      y: 30,
       hp: 100,
       maxHp: 100,
       state: 'idle' as const,
@@ -1063,8 +1072,8 @@ describe('Industrial Age Instant Troop Spawning', () => {
 
     // Stand ground unit should remain at post and not chase
     expect(guard.state).toBe('idle');
-    expect(guard.x).toBe(15);
-    expect(guard.y).toBe(15);
+    expect(guard.x).toBe(30);
+    expect(guard.y).toBe(30);
   });
 
   it('handles TRADE_COMMODITY command to exchange resources at Commercial Market', () => {
@@ -1090,17 +1099,17 @@ describe('Industrial Age Instant Troop Spawning', () => {
       productionQueue: []
     });
 
-    // Exchange 120 Wood for 100 Food
+    // Exchange 135 Wood for 100 Food (1.35x market spread)
     const ok = sim.processCommand('player_human', {
       type: 'TRADE_COMMODITY',
       buyResource: 'food',
       sellResource: 'wood',
       buyAmount: 100,
-      sellAmount: 120
+      sellAmount: 135
     });
 
     expect(ok).toBe(true);
-    expect(player.resources.wood).toBe(380);
+    expect(player.resources.wood).toBe(365);
     expect(player.resources.food).toBe(200);
 
     // Fail when insufficient resources
@@ -1109,7 +1118,7 @@ describe('Industrial Age Instant Troop Spawning', () => {
       buyResource: 'food',
       sellResource: 'wood',
       buyAmount: 1000,
-      sellAmount: 1200
+      sellAmount: 1350
     });
     expect(fail).toBe(false);
   });
@@ -1290,7 +1299,7 @@ describe('Industrial Age Instant Troop Spawning', () => {
       buyResource: 'food',
       sellResource: 'wood',
       buyAmount: 100,
-      sellAmount: 120
+      sellAmount: 135
     });
 
     const replayData = recorder.finalize(10, 1, 'Victory achieved through tactical dominance!');

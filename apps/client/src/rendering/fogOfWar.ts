@@ -1,7 +1,5 @@
 import * as THREE from 'three';
-import { UnitData, BuildingData } from '@agefront/shared';
-import { UNIT_DEFINITIONS } from '@agefront/shared';
-import { BUILDING_DEFINITIONS } from '@agefront/shared';
+import { UnitData, BuildingData, UNIT_DEFINITIONS, BUILDING_DEFINITIONS } from '@agefront/shared';
 
 export class FogOfWar {
   public width: number;
@@ -15,6 +13,8 @@ export class FogOfWar {
   private lastUpdateTime: number = 0;
   private prevVisibleIndices: number[] = [];
   private currVisibleIndices: number[] = [];
+  private visitStamp: Uint32Array;
+  private currentStamp: number = 1;
   public texture: THREE.CanvasTexture;
   public mesh: THREE.Mesh;
 
@@ -22,7 +22,8 @@ export class FogOfWar {
     this.width = width;
     this.height = height;
     this.myTeam = myTeam;
-    this.fogGrid = new Uint8Array(width * height); // initialized to 0 (Unexplored)
+    this.fogGrid = new Uint8Array(width * height);
+    this.visitStamp = new Uint32Array(width * height);
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = width;
@@ -30,7 +31,6 @@ export class FogOfWar {
     this.ctx = this.canvas.getContext('2d')!;
     this.imgData = this.ctx.createImageData(width, height);
 
-    // Initialize base shroud with pitch black unexplored pixels
     const totalTiles = width * height;
     const data = this.imgData.data;
     for (let i = 0; i < totalTiles; i++) {
@@ -46,7 +46,7 @@ export class FogOfWar {
     this.texture.magFilter = THREE.LinearFilter;
     this.texture.minFilter = THREE.LinearFilter;
 
-    // Overlay plane right above terrain
+    // Render shroud without depthTest so tall unexplored mountain peaks never poke through darkness
     const geom = new THREE.PlaneGeometry(width, height);
     geom.rotateX(-Math.PI / 2);
     geom.translate(width / 2, 0.25, height / 2);
@@ -54,10 +54,12 @@ export class FogOfWar {
     const mat = new THREE.MeshBasicMaterial({
       map: this.texture,
       transparent: true,
-      depthWrite: false
+      depthWrite: false,
+      depthTest: false
     });
 
     this.mesh = new THREE.Mesh(geom, mat);
+    this.mesh.renderOrder = 25;
   }
 
   public getCanvas(): HTMLCanvasElement {
@@ -78,24 +80,22 @@ export class FogOfWar {
   public updateVisibility(
     units: UnitData[],
     buildings: BuildingData[],
-    myPlayerId: string,
+    _myPlayerId: string,
     myTeam: number,
-    hasCartography: boolean = false
+    hasCartography: boolean = false,
+    civVisionBonus: number = 0
   ): void {
     if (this.isRevealedAll) return;
     const now = performance.now();
-    // Throttle fog re-computation and GPU texture upload to 12 FPS (every 80ms)
-    // Saves massive CPU cycles and GPU texture bandwidth without any perceptible visual difference
     if (now - this.lastUpdateTime < 80) {
       return;
     }
     this.lastUpdateTime = now;
 
     this.myTeam = myTeam;
-
     const data = this.imgData.data;
 
-    // 1. Demote any previously Visible (2) tiles to Explored (1)
+    // 1. Demote previously Visible (2) tiles to Explored (1)
     for (let i = 0; i < this.prevVisibleIndices.length; i++) {
       const idx = this.prevVisibleIndices[i];
       this.fogGrid[idx] = 1;
@@ -103,11 +103,17 @@ export class FogOfWar {
       data[pixelIdx] = 10;
       data[pixelIdx + 1] = 16;
       data[pixelIdx + 2] = 26;
-      data[pixelIdx + 3] = 52; // Gentle 20% soft shade
+      data[pixelIdx + 3] = 52;
     }
     this.currVisibleIndices.length = 0;
 
-    const visionBonus = hasCartography ? 2 : 0;
+    this.currentStamp++;
+    if (this.currentStamp >= 0xfffffffe) {
+      this.visitStamp.fill(0);
+      this.currentStamp = 1;
+    }
+
+    const visionBonus = (hasCartography ? 2 : 0) + civVisionBonus;
 
     // 2. Mark visible around friendly units
     for (let i = 0; i < units.length; i++) {
@@ -119,17 +125,16 @@ export class FogOfWar {
       }
     }
 
-    // 3. Mark visible around friendly buildings
+    // 3. Mark visible around constructed friendly buildings (foundations reveal small 3-tile work perimeter)
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
-      if (b.team === this.myTeam) {
+      if (b.team === this.myTeam && b.hp > 0) {
         const bdef = BUILDING_DEFINITIONS[b.type];
-        const range = (bdef ? bdef.visionRange : 8) + visionBonus;
+        const range = b.isConstructed ? ((bdef ? bdef.visionRange : 8) + visionBonus) : 3;
         this.revealCircle(b.x + b.width / 2, b.y + b.height / 2, range);
       }
     }
 
-    // Swap visible tracking lists
     const temp = this.prevVisibleIndices;
     this.prevVisibleIndices = this.currVisibleIndices;
     this.currVisibleIndices = temp;
@@ -146,6 +151,7 @@ export class FogOfWar {
 
     const r2 = radius * radius;
     const data = this.imgData.data;
+    const stamp = this.currentStamp;
 
     for (let y = minY; y <= maxY; y++) {
       const rowOffset = y * this.width;
@@ -155,11 +161,14 @@ export class FogOfWar {
         const dx = x - cx;
         if (dx * dx + dy2 <= r2) {
           const idx = rowOffset + x;
-          if (this.fogGrid[idx] !== 2) {
-            this.fogGrid[idx] = 2; // Visible
-            data[idx * 4 + 3] = 0; // completely transparent
+          if (this.visitStamp[idx] !== stamp) {
+            this.visitStamp[idx] = stamp;
+            if (this.fogGrid[idx] !== 2) {
+              this.fogGrid[idx] = 2;
+              data[idx * 4 + 3] = 0;
+            }
+            this.currVisibleIndices.push(idx);
           }
-          this.currVisibleIndices.push(idx);
         }
       }
     }
@@ -177,5 +186,13 @@ export class FogOfWar {
     const ty = Math.floor(y);
     if (tx < 0 || tx >= this.width || ty < 0 || ty >= this.height) return false;
     return this.fogGrid[ty * this.width + tx] >= 1;
+  }
+
+  public dispose(): void {
+    this.texture.dispose();
+    this.mesh.geometry.dispose();
+    (this.mesh.material as THREE.Material).dispose();
+    this.prevVisibleIndices = [];
+    this.currVisibleIndices = [];
   }
 }

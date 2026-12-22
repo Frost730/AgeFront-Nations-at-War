@@ -27,17 +27,16 @@ An epic historical real-time strategy (RTS) game inspired by the strategic depth
     - 🪨 **Stone**: `[count] Stone`
     - 🪙 **Gold (Treasury)**: `[count] Metal`
     - 📜 **Knowledge**: `[count] Knowledge`
-    - 📦 **Imperial Shipments**: `[count] Shipments`
-  - Gold-beveled Roman numeral **Era Plaque** (`[ I ]` to `[ IV ]`) with live match timer (`00:11:16`).
-  - **Quick Action Command Strip** (directly under top-left bar): Idle Settler (`💤`), Select Military (`📯`), Formations/Stances (`⚔️`), Naval Docks (`⚓`), Builders (`🔨`).
+  - Gold-beveled Roman numeral **Era Plaque** (`[ I ]` to `[ IV ]`) with live match timer (`00:00`).
+  - **Quick Action Command Strip** (directly under top-left bar): Idle Settler (`💤`), Select Military (`📯`), Formations/Stances (`⚔️`), Builders (`🔨`).
 - **Top-Right Primary Objectives & Ranked Scoreboard**:
   - **PRIMARY OBJECTIVES**: Interactive task list with gold checkboxes that update in real-time as objectives are fulfilled.
-  - **SCORE**: Real-time calculated leaderboard displaying player ranks, nation flag badges, commander names, scores, and alliance status (`[=]` / `[✕]`).
+  - **SCORE**: Real-time calculated leaderboard displaying player ranks, nation flag badges, commander names, authoritative scores, and alliance status (`[=]` / `[✕]`).
 - **Floating Narrator Tutorial Box**: Middle-left floating dialogue box with speech balloon (`💬 NARRATOR`) delivering contextual gameplay hints and empire advice.
 - **Bottom-Left Unified Command Console**:
-  - **Action Matrix**: 5×3 grid of action slots with hotkey letter badges (`Q`, `W`, `E`, `R`, `T`, `A`, `S`, `D`, `F`, `G`, `Z`, `X`).
-  - **Quick Action Sub-bar**: `[ ✕ ] delete` (disband / demolish), `[ 🔨 ] repair` (dispatch builders), `[ 🛡️ ] defend` (defensive stance).
-  - **Selected Entity Inspector**: 2D portrait frame, bold gold title, faction/player color dot, health bar with armor ratings (`🛡️ 4`, `🎯 20%`), combat/gather statistics, and active production progress bar.
+  - **Action Matrix**: 5×3 grid of action slots with hotkey letter badges (`Q`, `E`, `R`, `T`, `Y`, `F`, `G`, `H`, `Z`, `X`, `C`, `V`).
+  - **Quick Action Sub-bar**: `[ ✕ ] delete` (disband / demolish), `[ 🔨 ] repair` (dispatch closest workers), `[ 🛡️ ] defend` (cycle combat stance).
+  - **Selected Entity Inspector**: Portrait frame, bold gold title, faction/player color dot, health bar with real unit armor ratings (melee/pierce armor), combat/gather statistics, vision range, and active production progress bar.
 - **Bottom-Right Circular Brass-Rimmed Minimap**:
   - Circular terrain viewport with fog of war and resource deposits.
   - **Isometric trapezoidal camera view frustum** rendered directly onto the map.
@@ -73,14 +72,14 @@ An epic historical real-time strategy (RTS) game inspired by the strategic depth
 
 ### 💬 Rise of Nations In-Game Cheat Console (Single Player)
 Press **`[Enter]`** during any Single-Player skirmish to open the Commander Chat & Cheat Console:
-- `cheat resource all` — Awards +1,000 to all stockpiles (Food, Wood, Stone, Metal, Knowledge).
-- `cheat resource <type> <amount>` — Grants custom amounts of a specific resource (e.g. `cheat resource food 5000`).
+- `cheat resource all` — Awards +10,000 to all stockpiles (Food, Wood, Stone, Metal, Knowledge).
+- `cheat resource <type> <amount>` — Grants custom non-negative amounts of a specific resource (e.g. `cheat resource food 5000`).
 - `cheat age advance` — Instantly unlocks the next historical era.
 - `cheat reveal` — Uncovers the full map terrain and lifts the Fog of War.
 - `cheat defeat` — Defeats AI adversaries on the map.
 - `cheat victory` — Triggers instant military triumph.
 - `cheat help` — Displays the complete cheat code index.
-> **Note**: Cheats are strictly disabled in multiplayer LAN matches to ensure fair play.
+> **Note**: Cheats are strictly disabled in multiplayer LAN matches; `[Enter]` opens Team/All multiplayer chat instead.
 
 ---
 
@@ -129,11 +128,14 @@ agefront/
 │       │   ├── simulation/   # Deterministic SimulationEngine, A* pathfinder, map generator
 │       │   └── types/        # Shared game states, commands, and network payloads
 │       └── package.json
-├── tests/                    # Vitest automated test suite (52 tests)
+├── tests/                    # Vitest automated test suite
+│   ├── ai_difficulty_and_dragons.test.ts
 │   ├── ai_intelligence.test.ts
+│   ├── audit_verification.test.ts
 │   ├── camera_and_maps.test.ts
 │   ├── lan_approval.test.ts
 │   ├── lan_multiplayer.test.ts
+│   ├── large_map_performance.test.ts
 │   ├── privacy.test.ts
 │   └── simulation.test.ts
 ├── docs/                     # Logo assets & game reference documentation
@@ -147,8 +149,8 @@ agefront/
 ## 3. Quick Start & Local Development
 
 ### Prerequisites
-- Node.js (v18.0.0 or higher recommended)
-- npm (v9.0.0 or higher)
+- Node.js (`>=22.23.4`)
+- npm (`>=9.0.0`)
 
 ### Installation
 Clone the repository and install workspace dependencies:
@@ -223,12 +225,15 @@ Once players are ready, the host can:
 | **Right Click Damaged Building** | Order worker(s) to repair building |
 | **WASD / Arrow Keys** | Pan tactical camera across the map |
 | **Mouse Wheel** | Zoom camera in and out |
-| **`[Enter]`** | Open In-Game Commander Chat & Cheat Console (Single Player) |
-| **`Z`** | Find and select next idle citizen worker |
-| **`V`** | Select all active military units |
-| **`[Q, W, E, R, T...]`** | Trigger corresponding command matrix action / building |
+| **`[Enter]`** | Open In-Game Commander Chat & Cheat Console (SP) / Team & All Chat (MP) |
+| **`.` or `Z`** | Cycle and select next idle citizen worker |
+| **`V`** | Select all active combat military units |
+| **`T`** | Open Tech Tree & Research Codex |
+| **`[Q, E, R, T, Y, F, G...]`** | Trigger corresponding command matrix action / building |
 | **Ctrl + [1–9]** | Assign selected units to control group |
-| **[1–9]** | Recall assigned control group |
+| **[1–9]** | Recall control group (double-tap jumps camera) |
+| **`Delete`** | Disband or demolish selected own entity |
+| **`F10`** | Toggle in-game menu |
 | **Escape** | Deselect or cancel current building placement |
 
 ---
@@ -239,7 +244,7 @@ Run the complete test suite with Vitest:
 ```bash
 npm run test
 ```
-All **52/52** automated tests verify:
+Automated tests verify:
 - Deterministic seeded procedural map generation across all climates.
 - A* grid pathfinding and collision avoidance.
 - Citizen worker gathering, returning resources, constructing foundations, and repairing.
@@ -269,3 +274,4 @@ npm run start
 - **Visual Theme & UI**: Custom handcrafted CSS/HTML suite modeling the classical deckled parchment, timber backdrops, and beveled gold/crimson styling of the *Age of Empires* franchise.
 - **Graphics**: Procedural 3D models and terrain built dynamically with Three.js geometries and vertex-shaded materials.
 - **Audio**: 100% procedural sound effects and ambient orchestral melodies synthesized in real-time via the browser's native Web Audio API (`AudioContext`). No proprietary or commercial assets copied.
+- **Fonts & Offline Mode**: Uses local system serif/sans fallback fonts — zero external CDN or Google Fonts requests required during offline LAN play.

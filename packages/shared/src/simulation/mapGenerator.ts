@@ -5,7 +5,12 @@ export class PRNG {
   private s: number;
 
   constructor(seed: number) {
-    this.s = Math.floor(seed) || 123456789;
+    if (!Number.isFinite(seed) || seed === 0) {
+      this.s = 0x6d2b79f5;
+    } else {
+      const normalized = Math.floor(seed) >>> 0;
+      this.s = normalized === 0 ? 0x9e3779b9 : normalized;
+    }
   }
 
   next(): number {
@@ -453,19 +458,30 @@ export function generateMap(mapType: MapType, size: number = 240, seed: number =
   // 1. Guaranteed balanced starting resources around each player
   // 2. Map-wide distributed resource deposits
   const resourceNodes: ResourceNodeData[] = [];
+  const nodeOccupied = new Set<string>();
   let nodeIdCounter = 1;
 
-  const createNode = (type: 'food' | 'wood' | 'stone' | 'metal', x: number, y: number, amount: number) => {
-    // Ensure tile is walkable so workers can reach it
+  const createNode = (type: 'food' | 'wood' | 'stone' | 'metal', x: number, y: number, amount: number): boolean => {
+    if (x < 0 || x >= size || y < 0 || y >= size) return false;
+    const key = `${x},${y}`;
+    if (nodeOccupied.has(key)) return false;
+
     const tile = getTile(x, y);
-    if (tile) {
-      if (type === 'wood') {
-        tile.terrain = 'forest';
-        tile.walkable = false; // trees can be harvested from adjacent tile
-      } else {
-        tile.walkable = true;
+    if (!tile) return false;
+    // Never place deposits on water or mountains
+    if (tile.terrain === 'water' || tile.terrain === 'mountain') return false;
+    if (tile.terrain !== 'grass' && tile.terrain !== 'sand' && tile.terrain !== 'forest') return false;
+
+    if (type === 'wood') {
+      tile.terrain = 'forest';
+      tile.walkable = false; // trees can be harvested from adjacent tile
+    } else {
+      if (tile.terrain === 'forest') {
+        tile.terrain = defaultTerrain;
       }
+      tile.walkable = true;
     }
+    nodeOccupied.add(key);
     resourceNodes.push({
       id: `res_${nodeIdCounter++}`,
       type,
@@ -474,6 +490,7 @@ export function generateMap(mapType: MapType, size: number = 240, seed: number =
       amount,
       maxAmount: amount
     });
+    return true;
   };
 
   // Starting resources for each player
@@ -529,9 +546,6 @@ export function generateMap(mapType: MapType, size: number = 240, seed: number =
   }
 
   // Populate rich harvestable timber stands in natural forest groves (scalable, high-performance distribution)
-  const nodeOccupied = new Set<string>();
-  resourceNodes.forEach(n => nodeOccupied.add(`${n.x},${n.y}`));
-
   const maxWildWoodNodes = Math.min(250, Math.floor(size * 0.8));
   let wildWoodCount = 0;
   const step = Math.max(3, Math.floor(size / 30));

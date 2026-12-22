@@ -318,7 +318,7 @@ export class TerrainMesh {
         // 2. Subtle, realistic snow ONLY on highest crests & arêtes (vy >= 3.6 AND ny > 0.52)
         // Never excessive, strictly crowning the peaks where snow naturally accumulates
         if (biomeAllowSnow && vy >= biomeSnowMinElev && ny > 0.52) {
-          const snowFactor = Math.min(1.0, (vy - 3.6) / 0.85);
+          const snowFactor = Math.min(1.0, (vy - biomeSnowMinElev) / 0.85);
           const snowSlopeFactor = Math.min(1.0, (ny - 0.52) / 0.3);
           const snowAmount = snowFactor * snowSlopeFactor;
           const alpineSnow = new THREE.Color(0xf0f4f8); // Crisp alpine snow
@@ -477,8 +477,14 @@ export class TerrainMesh {
     skirtGeom.rotateX(-Math.PI / 2);
     skirtGeom.translate(width / 2, -1.0, height / 2);
 
+    const skirtColor =
+      this.mapType === 'desert_oasis' ? 0xb5894b :
+      this.mapType === 'highland_kingdom' ? 0x26312d :
+      this.mapType === 'black_forest' ? 0x0e190c :
+      this.mapType === 'riverlands' ? 0x25381f :
+      0x22351f;
     const skirtMat = new THREE.MeshStandardMaterial({
-      color: 0x22351f,
+      color: skirtColor,
       roughness: 0.95,
       metalness: 0.02,
       flatShading: false
@@ -720,9 +726,11 @@ export class TerrainMesh {
         const hash2 = Math.sin(idx * 39.346 + 11.135) * 23421.631;
         const jz1 = ((hash2 - Math.floor(hash2)) - 0.5) * 0.28;
 
-        // Primary mature canopy tree
+        // Primary mature canopy tree seated at exact terrain height
+        const px1 = tx + 0.5 + jx1;
+        const pz1 = tz + 0.5 + jz1;
         forestSpots.push({
-          pos: new THREE.Vector3(tx + 0.5 + jx1, t.elevation * 0.85, tz + 0.5 + jz1),
+          pos: new THREE.Vector3(px1, this.getElevationAt(px1, pz1), pz1),
           isPrimary: true
         });
 
@@ -731,8 +739,10 @@ export class TerrainMesh {
         const jx2 = ((hash3 - Math.floor(hash3)) - 0.5) * 0.52;
         const hash4 = Math.sin(idx * 93.411 + 33.719) * 17892.456;
         const jz2 = ((hash4 - Math.floor(hash4)) - 0.5) * 0.52;
+        const px2 = tx + 0.5 + jx2;
+        const pz2 = tz + 0.5 + jz2;
         forestSpots.push({
-          pos: new THREE.Vector3(tx + 0.5 + jx2, t.elevation * 0.85, tz + 0.5 + jz2),
+          pos: new THREE.Vector3(px2, this.getElevationAt(px2, pz2), pz2),
           isPrimary: false
         });
       }
@@ -1361,13 +1371,6 @@ export class TerrainMesh {
       flatShading: false
     });
 
-    // Tree geometries for wood nodes
-    const trunkGeom = new THREE.CylinderGeometry(0.14, 0.18, 0.95, 5);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.9, flatShading: false });
-    const cone1Geom = new THREE.ConeGeometry(0.88, 1.25, 5);
-    const cone2Geom = new THREE.ConeGeometry(0.68, 1.05, 5);
-    const foliageMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.7, flatShading: false });
-
     nodes.forEach(node => {
       let obj: THREE.Object3D;
 
@@ -1455,7 +1458,8 @@ export class TerrainMesh {
         obj = foodGroup;
       }
 
-      obj.position.set(node.x + 0.5, 0.35, node.y + 0.5);
+      const nodeGroundY = this.getElevationAt(node.x + 0.5, node.y + 0.5);
+      obj.position.set(node.x + 0.5, nodeGroundY + 0.2, node.y + 0.5);
 
       // Tag for raycasting
       obj.userData = { entityType: 'resource', entityId: node.id, resourceType: node.type };
@@ -1499,52 +1503,135 @@ export class TerrainMesh {
     this.windUniforms.uTime.value = time;
   }
 
-  // Update glowing civilization territory borders on the terrain
-  public updateTerritoryBorders(tiles: MapTile[], playerColors: Map<string, string>): void {
-    while (this.borderLinesGroup.children.length > 0) {
-      const child = this.borderLinesGroup.children[0];
-      this.borderLinesGroup.remove(child);
+  // Hide depleted instanced forest trees on a cleared wood tile
+  private clearedWoodSet: Set<string> = new Set();
+  private forestInstanceLookup: Map<string, { mesh: THREE.InstancedMesh; index: number }[]> | null = null;
+
+  public clearWoodTile(tx: number, tz: number): void {
+    const key = `${tx},${tz}`;
+    if (this.clearedWoodSet.has(key)) return;
+    this.clearedWoodSet.add(key);
+
+    if (!this.forestInstanceLookup) {
+      this.forestInstanceLookup = new Map();
+      const tmpMat = new THREE.Matrix4();
+      const tmpPos = new THREE.Vector3();
+      this.group.traverse((child) => {
+        if ((child as THREE.InstancedMesh).isInstancedMesh) {
+          const im = child as THREE.InstancedMesh;
+          for (let i = 0; i < im.count; i++) {
+            im.getMatrixAt(i, tmpMat);
+            tmpPos.setFromMatrixPosition(tmpMat);
+            const tkey = `${Math.floor(tmpPos.x)},${Math.floor(tmpPos.z)}`;
+            let list = this.forestInstanceLookup!.get(tkey);
+            if (!list) {
+              list = [];
+              this.forestInstanceLookup!.set(tkey, list);
+            }
+            list.push({ mesh: im, index: i });
+          }
+        }
+      });
     }
 
-    const segmentsByTeam = new Map<number, THREE.Vector3[]>();
+    const entries = this.forestInstanceLookup.get(key);
+    if (entries) {
+      const zero = new THREE.Matrix4().makeScale(0, 0, 0);
+      const dirtyMeshes = new Set<THREE.InstancedMesh>();
+      for (const e of entries) {
+        e.mesh.setMatrixAt(e.index, zero);
+        dirtyMeshes.add(e.mesh);
+      }
+      for (const m of dirtyMeshes) {
+        m.instanceMatrix.needsUpdate = true;
+      }
+    }
+  }
 
-    for (let y = 0; y < this.height - 1; y++) {
-      for (let x = 0; x < this.width - 1; x++) {
+  // Update glowing civilization territory borders on the terrain (4 edges, player colors, terrain Y, proper disposal)
+  public updateTerritoryBorders(tiles: MapTile[], playerColors: Map<string, string>): void {
+    while (this.borderLinesGroup.children.length > 0) {
+      const child = this.borderLinesGroup.children[0] as THREE.LineSegments;
+      this.borderLinesGroup.remove(child);
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) {
+        if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+        else child.material.dispose();
+      }
+    }
+
+    const teamColorMap = new Map<number, string>();
+    for (const tile of tiles) {
+      if (tile.territoryTeam && tile.territoryOwnerId && !teamColorMap.has(tile.territoryTeam)) {
+        const c = playerColors.get(tile.territoryOwnerId);
+        if (c) teamColorMap.set(tile.territoryTeam, c);
+      }
+    }
+
+    const segmentsByTeam = new Map<number, number[]>();
+    const pushSeg = (team: number, x1: number, z1: number, x2: number, z2: number) => {
+      let arr = segmentsByTeam.get(team);
+      if (!arr) {
+        arr = [];
+        segmentsByTeam.set(team, arr);
+      }
+      const y1 = this.getElevationAt(x1, z1) + 0.14;
+      const y2 = this.getElevationAt(x2, z2) + 0.14;
+      arr.push(x1, y1, z1, x2, y2, z2);
+    };
+
+    for (let y = 0; y < this.height; y++) {
+      for (let x = 0; x < this.width; x++) {
         const curr = tiles[y * this.width + x];
-        const right = tiles[y * this.width + (x + 1)];
-        const bottom = tiles[(y + 1) * this.width + x];
-
-        if (curr.territoryTeam !== undefined) {
-          if (right && right.territoryTeam !== curr.territoryTeam) {
-            if (!segmentsByTeam.has(curr.territoryTeam)) segmentsByTeam.set(curr.territoryTeam, []);
-            segmentsByTeam.get(curr.territoryTeam)!.push(
-              new THREE.Vector3(x + 1, 0.08, y),
-              new THREE.Vector3(x + 1, 0.08, y + 1)
-            );
-          }
-          if (bottom && bottom.territoryTeam !== curr.territoryTeam) {
-            if (!segmentsByTeam.has(curr.territoryTeam)) segmentsByTeam.set(curr.territoryTeam, []);
-            segmentsByTeam.get(curr.territoryTeam)!.push(
-              new THREE.Vector3(x, 0.08, y + 1),
-              new THREE.Vector3(x + 1, 0.08, y + 1)
-            );
-          }
+        const t = curr?.territoryTeam;
+        if (!t) continue;
+        // Left edge
+        if (x === 0 || tiles[y * this.width + (x - 1)]?.territoryTeam !== t) {
+          pushSeg(t, x, y, x, y + 1);
+        }
+        // Right edge
+        if (x === this.width - 1 || tiles[y * this.width + (x + 1)]?.territoryTeam !== t) {
+          pushSeg(t, x + 1, y, x + 1, y + 1);
+        }
+        // Top edge
+        if (y === 0 || tiles[(y - 1) * this.width + x]?.territoryTeam !== t) {
+          pushSeg(t, x, y, x + 1, y);
+        }
+        // Bottom edge
+        if (y === this.height - 1 || tiles[(y + 1) * this.width + x]?.territoryTeam !== t) {
+          pushSeg(t, x, y + 1, x + 1, y + 1);
         }
       }
     }
 
-    for (const [team, points] of segmentsByTeam.entries()) {
-      if (points.length === 0) continue;
-      const geom = new THREE.BufferGeometry().setFromPoints(points);
-      const color = team === 1 ? 0x38bdf8 : 0xef4444;
+    for (const [team, coords] of segmentsByTeam.entries()) {
+      if (coords.length === 0) continue;
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(coords, 3));
+      const colorHex = teamColorMap.get(team) || (team === 1 ? '#38bdf8' : team === 2 ? '#ef4444' : '#facc15');
       const mat = new THREE.LineBasicMaterial({
-        color,
-        linewidth: 2,
+        color: colorHex,
         transparent: true,
         opacity: 0.85
       });
       const lines = new THREE.LineSegments(geom, mat);
       this.borderLinesGroup.add(lines);
     }
+  }
+
+  public dispose(): void {
+    this.forestInstanceLookup = null;
+    this.clearedWoodSet.clear();
+    this.resourceMeshes.clear();
+    this.group.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh || (child as THREE.LineSegments).isLineSegments) {
+        const obj = child as THREE.Mesh;
+        if (obj.geometry) obj.geometry.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+        for (const mat of mats) {
+          if (!mat.userData?.shared) mat.dispose();
+        }
+      }
+    });
   }
 }

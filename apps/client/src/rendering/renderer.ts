@@ -9,6 +9,7 @@ import {
   BuildingType,
   UnitType,
   BUILDING_DEFINITIONS,
+  UNIT_DEFINITIONS,
   MapType
 } from '@agefront/shared';
 import { CameraController } from '../camera/cameraController.js';
@@ -198,6 +199,63 @@ export class GameRenderer {
   private activeGroundColor: THREE.Color = new THREE.Color();
 
   private rallyLine: THREE.Line | null = null;
+  private pendingDragonBreaths: { fireAt: number; attackerPos: THREE.Vector3; targetPos: THREE.Vector3 }[] = [];
+  private webglAvailable: boolean = true;
+  private webglLost: boolean = false;
+  private resizeHandler: (() => void) | null = null;
+  public onWebglError: ((msg: string) => void) | null = null;
+  private shadowEnabled: boolean = true;
+  private basePixelRatioCap: number = 1.25;
+
+  private disposeObject3D(obj: THREE.Object3D): void {
+    obj.traverse((child: any) => {
+      if (child.geometry && typeof child.geometry.dispose === 'function' && !child.geometry.userData?.shared) {
+        child.geometry.dispose();
+      }
+      if (child.material) {
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        for (const mat of mats) {
+          if (mat && !mat.userData?.shared && typeof mat.dispose === 'function') {
+            if (mat.map && mat.map.userData?.ephemeral && typeof mat.map.dispose === 'function') {
+              mat.map.dispose();
+            }
+            mat.dispose();
+          }
+        }
+      }
+    });
+  }
+
+  public isWebglAvailable(): boolean {
+    return this.webglAvailable;
+  }
+
+  public setShadowsEnabled(enabled: boolean): void {
+    this.shadowEnabled = enabled;
+    if (this.webglAvailable && this.renderer) {
+      this.renderer.shadowMap.enabled = enabled;
+      this.sunLight.castShadow = enabled;
+    }
+  }
+
+  public setQuality(quality: 'low' | 'medium' | 'high'): void {
+    this.basePixelRatioCap = quality === 'low' ? 1.0 : quality === 'high' ? 2.0 : 1.25;
+    if (this.webglAvailable && this.renderer) {
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.basePixelRatioCap));
+    }
+    this.setShadowsEnabled(quality !== 'low');
+  }
+
+  public clearWoodTile(x: number, y: number): void {
+    this.terrainMesh?.clearWoodTile(x, y);
+  }
+
+  public updateTerritory(tiles: MapTile[], players: PlayerState[]): void {
+    if (!this.terrainMesh) return;
+    const colorMap = new Map<string, string>();
+    for (const p of players) colorMap.set(p.id, p.color);
+    this.terrainMesh.updateTerritoryBorders(tiles, colorMap);
+  }
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -205,25 +263,56 @@ export class GameRenderer {
     this.scene.background = new THREE.Color(0x6b8ea8); // Soft historical daytime sky (Rise of Nations / AoE)
     this.scene.fog = new THREE.Fog(0x6b8ea8, 120, 280); // Crisp playable area with gentle horizon fade
 
-    const aspect = window.innerWidth / window.innerHeight;
-    // Age of Empires isometric telephoto FOV (32 degrees compresses perspective into crisp isometric orthographic look)
+    const aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
     this.camera = new THREE.PerspectiveCamera(32, aspect, 0.5, 500);
     this.cameraController = new CameraController(this.camera);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
-    // Cap pixel ratio to 1.25 to prevent 4K GPU fill-rate throttling on high-DPI displays
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    // Safe WebGL initialization with clear fallback banner for unsupported GPUs/browsers
+    try {
+      this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+      this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.basePixelRatioCap));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.15;
+
+      canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        this.webglLost = true;
+        this.onWebglError?.('WebGL graphics context lost. Attempting to restore...');
+      });
+      canvas.addEventListener('webglcontextrestored', () => {
+        this.webglLost = false;
+        this.onWebglError?.('');
+      });
+    } catch (err: any) {
+      this.webglAvailable = false;
+      this.renderer = null as any;
+      console.error('[Renderer] Failed to initialize WebGL:', err);
+      const fallback = document.createElement('div');
+      fallback.id = 'webgl-fallback-banner';
+      fallback.style.cssText = `
+        position: fixed; inset: 0; z-index: 99999;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        background: radial-gradient(circle, #2b1809 0%, #0d0603 100%);
+        color: #fef08a; font-family: Georgia, serif; padding: 32px; text-align: center; gap: 14px;
+      `;
+      fallback.innerHTML = `
+        <h1 style="font-size: 28px; margin: 0;">3D WebGL Renderer Unavailable</h1>
+        <p style="max-width: 520px; color: #f8fafc; font-family: system-ui, sans-serif; font-size: 14px; line-height: 1.5;">
+          Agefront: Nations at War requires WebGL hardware acceleration to render the 3D battlefield.
+          Please enable Hardware Acceleration in your browser settings, update GPU drivers, or switch to a WebGL-capable browser (Chrome, Edge, Firefox).
+        </p>
+      `;
+      document.body.appendChild(fallback);
+    }
 
     // Atmospheric Warm Natural Lighting (Age of Empires II style)
     this.hemiLight = new THREE.HemisphereLight(0xdceaf8, 0x485836, 0.95);
     this.scene.add(this.hemiLight);
 
-    // North-West Sun casting crisp high-contrast shadows towards South-East (AoE style)
+    // North-West Sun casting crisp high-contrast shadows towards South-East (follows camera target!)
     this.sunLight = new THREE.DirectionalLight(0xfff8e8, 1.65);
     this.sunLight.position.set(-70, 110, -50);
     this.sunLight.castShadow = true;
@@ -231,119 +320,163 @@ export class GameRenderer {
     this.sunLight.shadow.mapSize.height = 2048;
     this.sunLight.shadow.camera.near = 10;
     this.sunLight.shadow.camera.far = 350;
-    this.sunLight.shadow.camera.left = -140;
-    this.sunLight.shadow.camera.right = 140;
-    this.sunLight.shadow.camera.top = 140;
-    this.sunLight.shadow.camera.bottom = -140;
+    this.sunLight.shadow.camera.left = -95;
+    this.sunLight.shadow.camera.right = 95;
+    this.sunLight.shadow.camera.top = 95;
+    this.sunLight.shadow.camera.bottom = -95;
     this.sunLight.shadow.bias = -0.0003;
     this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
 
     // Dynamic Settlement Night Hearth / Lantern point light
     this.townCenterNightLight = new THREE.PointLight(0xff9a3c, 0.0, 38, 1.8);
     this.townCenterNightLight.position.set(24, 4.5, 24);
     this.scene.add(this.townCenterNightLight);
 
-    window.addEventListener('resize', () => {
-      this.camera.aspect = window.innerWidth / window.innerHeight;
+    this.resizeHandler = () => {
+      if (!this.webglAvailable || !this.renderer) return;
+      this.camera.aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.cameraController.clampCameraToMap();
-    });
+    };
+    window.addEventListener('resize', this.resizeHandler);
+  }
+
+  public dispose(): void {
+    this.clearGameScene();
+    if (this.resizeHandler) {
+      window.removeEventListener('resize', this.resizeHandler);
+      this.resizeHandler = null;
+    }
+    if (this.webglAvailable && this.renderer) {
+      this.renderer.dispose();
+    }
   }
 
   public clearGameScene(): void {
-        if (this.cloudShadowMesh) {
+    if (this.cloudShadowMesh) {
       this.scene.remove(this.cloudShadowMesh);
+      this.disposeObject3D(this.cloudShadowMesh);
       this.cloudShadowMesh = null;
       this.cloudShadowTexture = null;
     }
     if (this.dustMotes) {
       this.scene.remove(this.dustMotes);
+      this.disposeObject3D(this.dustMotes);
       this.dustMotes = null;
     }
 
-    // 1. Remove all units
+    // 1. Remove & dispose all units
     for (const mesh of this.unitMeshes.values()) {
       this.scene.remove(mesh);
+      this.disposeObject3D(mesh);
     }
     this.unitMeshes.clear();
 
-    // 2. Remove all buildings
+    // 2. Remove & dispose all buildings
     for (const mesh of this.buildingMeshes.values()) {
       this.scene.remove(mesh);
+      this.disposeObject3D(mesh);
     }
     this.buildingMeshes.clear();
     this.rotatorObjects = [];
     this.windObjects = [];
     this.lanternMeshes = [];
 
-    // 3. Remove all selection rings
+    // 3. Remove & dispose all selection rings
     for (const ring of this.selectionRings.values()) {
       this.scene.remove(ring);
+      this.disposeObject3D(ring);
     }
     this.selectionRings.clear();
 
-    // 4. Remove all health bars & status bars
+    // 4. Remove & dispose all health bars & status bars
     for (const hb of this.healthBars.values()) {
       this.scene.remove(hb);
+      this.disposeObject3D(hb);
     }
     this.healthBars.clear();
     this.healthBarLastHp.clear();
 
     for (const sb of this.buildingStatusBars.values()) {
       this.scene.remove(sb);
+      this.disposeObject3D(sb);
     }
     this.buildingStatusBars.clear();
     this.buildingStatusLastState.clear();
     this.buildingStatusLastTime.clear();
 
-    // 5. Remove terrain & fog
+    // 5. Remove & dispose terrain & fog
     if (this.terrainMesh) {
       this.scene.remove(this.terrainMesh.group);
+      this.terrainMesh.dispose();
       this.terrainMesh = null;
     }
     if (this.fogOfWar) {
       this.scene.remove(this.fogOfWar.mesh);
+      this.fogOfWar.dispose();
       this.fogOfWar = null;
     }
 
-    // 6. Remove rally indicators & ghost placement
+    // 6. Remove & dispose rally indicators & ghost placement
     if (this.rallyFlag) {
       this.scene.remove(this.rallyFlag);
+      this.disposeObject3D(this.rallyFlag);
       this.rallyFlag = null;
     }
     if (this.rallyLine) {
       this.scene.remove(this.rallyLine);
+      this.disposeObject3D(this.rallyLine);
       this.rallyLine = null;
     }
     if (this.placementGhostGroup) {
       this.scene.remove(this.placementGhostGroup);
+      this.disposeObject3D(this.placementGhostGroup);
       this.placementGhostGroup = null;
     }
-    if (this.placementFootprintMesh) {
-      this.scene.remove(this.placementFootprintMesh);
-      this.placementFootprintMesh = null;
-    }
+    this.placementFootprintMesh = null;
+    this.currentGhostType = null;
 
-    // 7. Remove visual effects & projectiles
+    // 7. Remove & dispose ground scars, battlefield remains, projectiles, effects, order markers, and pending timers
+    for (const scar of this.groundScars) {
+      this.scene.remove(scar.mesh);
+      this.disposeObject3D(scar.mesh);
+    }
+    this.groundScars = [];
+
+    for (const rem of this.battlefieldRemains) {
+      this.scene.remove(rem.group);
+      this.disposeObject3D(rem.group);
+    }
+    this.battlefieldRemains = [];
+
+    this.lastDragonBreathTime.clear();
+    this.pendingDragonBreaths = [];
+
     for (const p of this.visualProjectiles) {
       this.scene.remove(p.mesh);
+      this.disposeObject3D(p.mesh);
     }
     this.visualProjectiles = [];
 
     for (const eff of this.visualEffects) {
       this.scene.remove(eff.mesh);
+      this.disposeObject3D(eff.mesh);
     }
     this.visualEffects = [];
 
     for (const om of this.orderMarkers) {
       this.scene.remove(om.mesh);
+      this.disposeObject3D(om.mesh);
     }
     this.orderMarkers = [];
 
     // 8. Render a clean blank frame
-    this.renderer.clear();
-    this.renderer.render(this.scene, this.camera);
+    if (this.webglAvailable && this.renderer && !this.webglLost) {
+      this.renderer.clear();
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   public initMap(
@@ -405,10 +538,13 @@ export class GameRenderer {
 
   }
 
-  // Exact 3D Interactive Raycasting for Units, Buildings, and Resources
+  // Exact 3D Interactive Raycasting for Units, Buildings, and Resources (uses canvas bounding rect)
   public raycastInteractive(screenX: number, screenY: number): InteractiveHit | null {
-    const ndcX = (screenX / window.innerWidth) * 2 - 1;
-    const ndcY = -(screenY / window.innerHeight) * 2 + 1;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(1, rect.width || window.innerWidth);
+    const h = Math.max(1, rect.height || window.innerHeight);
+    const ndcX = ((screenX - rect.left) / w) * 2 - 1;
+    const ndcY = -((screenY - rect.top) / h) * 2 + 1;
     this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
 
     const interactiveGroups: THREE.Object3D[] = [
@@ -437,8 +573,11 @@ export class GameRenderer {
   }
 
   public raycastGround(screenX: number, screenY: number): THREE.Vector3 | null {
-    const ndcX = (screenX / window.innerWidth) * 2 - 1;
-    const ndcY = -(screenY / window.innerHeight) * 2 + 1;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(1, rect.width || window.innerWidth);
+    const h = Math.max(1, rect.height || window.innerHeight);
+    const ndcX = ((screenX - rect.left) / w) * 2 - 1;
+    const ndcY = -((screenY - rect.top) / h) * 2 + 1;
     this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
 
     const hit = new THREE.Vector3();
@@ -453,7 +592,8 @@ export class GameRenderer {
     geom.rotateX(-Math.PI / 2);
     const mat = new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
     const ring = new THREE.Mesh(geom, mat);
-    ring.position.set(x, 0.12, z);
+    const groundY = this.terrainMesh?.getElevationAt(x, z) || 0;
+    ring.position.set(x, groundY + 0.14, z);
     this.scene.add(ring);
     this.orderMarkers.push({ mesh: ring, createdAt: performance.now(), duration: 400 });
   }
@@ -473,7 +613,8 @@ export class GameRenderer {
     if (this.fogOfWar) {
       const myPlayer = players.find(p => p.id === myPlayerId);
       const hasCartography = myPlayer?.researchedTechs.includes('cartography') ?? false;
-      this.fogOfWar.updateVisibility(units, buildings, myPlayerId, myTeam, hasCartography);
+      const civVisionBonus = myPlayer?.civ === 'Nambara Alliance' ? 3 : 0;
+      this.fogOfWar.updateVisibility(units, buildings, myPlayerId, myTeam, hasCartography, civVisionBonus);
     }
 
     // Fast O(1) position lookup map for all entities
@@ -500,6 +641,7 @@ export class GameRenderer {
       if (!group) {
         const teamColor = playerColorMap.get(unit.ownerId) || '#3b82f6';
         group = createUnitModel(unit, teamColor);
+        group.userData.unitType = unit.type;
         const initGroundY = this.terrainMesh?.getElevationAt(unit.x, unit.y) || 0;
         group.position.set(unit.x, unit.type === 'dragon' ? initGroundY + 2.8 : initGroundY, unit.y);
         this.unitMeshes.set(unit.id, group);
@@ -508,6 +650,7 @@ export class GameRenderer {
 
       group.visible = shouldRender;
       if (shouldRender) {
+        const nowPerf = performance.now();
         group.position.x += (unit.x - group.position.x) * Math.min(1.0, 16 * dt);
         group.position.z += (unit.y - group.position.z) * Math.min(1.0, 16 * dt);
 
@@ -515,7 +658,7 @@ export class GameRenderer {
 
         if (unit.type === 'dragon') {
           // Elevated flight height + smooth hovering wave
-          const hoverOffset = Math.sin(Date.now() * 0.0035 + (unit.id.charCodeAt(unit.id.length - 1) || 0)) * 0.35;
+          const hoverOffset = Math.sin(nowPerf * 0.0035 + (unit.id.charCodeAt(unit.id.length - 1) || 0)) * 0.35;
           const targetDragonY = currentGroundElev + 2.8 + hoverOffset;
           group.position.y += (targetDragonY - group.position.y) * Math.min(1.0, 12 * dt);
 
@@ -557,15 +700,16 @@ export class GameRenderer {
         }
 
         // Procedural articulated unit animations for all unit actions & dragon flight/combat
-        this.animateUnitActions(unit, group, Date.now(), dt, units, buildings, entityPosMap);
+        this.animateUnitActions(unit, group, nowPerf, dt, units, buildings, entityPosMap);
       }
     }
 
-    // Remove deleted units
+    // Remove & dispose deleted units
     for (const [id, mesh] of this.unitMeshes.entries()) {
       if (!currentUnitIds.has(id)) {
         this.spawnBattlefieldRemains(mesh.position.x, mesh.position.z, mesh.userData?.unitType);
         this.scene.remove(mesh);
+        this.disposeObject3D(mesh);
         this.unitMeshes.delete(id);
         this.removeSelectionRing(id);
         this.removeHealthBar(id);
@@ -594,6 +738,7 @@ export class GameRenderer {
       if (!group || wasConstructed !== bldg.isConstructed) {
         if (group) {
           this.scene.remove(group);
+          this.disposeObject3D(group);
           this.rotatorObjects = this.rotatorObjects.filter(r => r.bldgId !== bldg.id);
           this.windObjects = this.windObjects.filter(w => w.bldgId !== bldg.id);
           this.lanternMeshes = this.lanternMeshes.filter(m => m.userData?.bldgId !== bldg.id);
@@ -810,9 +955,11 @@ export class GameRenderer {
     this.rallyLine.visible = true;
     (this.rallyLine.material as THREE.LineDashedMaterial).color.setHex(colorNum);
 
+    const startY = (this.terrainMesh?.getElevationAt(startX, startZ) || 0) + 0.18;
+    const endY = (this.terrainMesh?.getElevationAt(endX, endZ) || 0) + 0.18;
     const points = [
-      new THREE.Vector3(startX, 0.15, startZ),
-      new THREE.Vector3(endX, 0.15, endZ)
+      new THREE.Vector3(startX, startY, startZ),
+      new THREE.Vector3(endX, endY, endZ)
     ];
     this.rallyLine.geometry.dispose();
     this.rallyLine.geometry = new THREE.BufferGeometry().setFromPoints(points);
@@ -823,6 +970,7 @@ export class GameRenderer {
     if (!buildingType || groundX === undefined || groundZ === undefined) {
       if (this.placementGhostGroup) {
         this.scene.remove(this.placementGhostGroup);
+        this.disposeObject3D(this.placementGhostGroup);
         this.placementGhostGroup = null;
         this.placementFootprintMesh = null;
         this.currentGhostType = null;
@@ -839,6 +987,7 @@ export class GameRenderer {
     if (this.currentGhostType !== buildingType || !this.placementGhostGroup) {
       if (this.placementGhostGroup) {
         this.scene.remove(this.placementGhostGroup);
+        this.disposeObject3D(this.placementGhostGroup);
       }
       this.currentGhostType = buildingType;
       this.placementGhostGroup = new THREE.Group();
@@ -892,7 +1041,8 @@ export class GameRenderer {
       this.scene.add(this.placementGhostGroup);
     }
 
-    this.placementGhostGroup.position.set(px, 0, pz);
+    const ghostGroundY = this.terrainMesh?.getElevationAt(px + def.width / 2, pz + def.height / 2) || 0;
+    this.placementGhostGroup.position.set(px, ghostGroundY, pz);
     if (this.placementFootprintMesh) {
       (this.placementFootprintMesh.material as THREE.MeshBasicMaterial).color.setHex(isValid ? 0x22c55e : 0xef4444);
     }
@@ -1520,11 +1670,11 @@ export class GameRenderer {
 
     const hasPath = Boolean(unit.path && unit.path.length > 0);
     const isNavigating = unit.state === 'moving' || unit.state === 'returning_resources';
-    const isTaskWalking = (unit.state === 'gathering' || unit.state === 'building' || unit.state === 'repairing' || unit.state === 'trading') && (hasPath || distMoved > 0.0003);
-    const isMoving = isNavigating || isTaskWalking || (unit.state === 'attacking' && hasPath) || (frameSpeed > 0.06);
+    const isTaskWalking = (unit.state === 'gathering' || unit.state === 'building' || unit.state === 'repairing' || unit.state === 'trading') && (hasPath || frameSpeed > 0.08 || distMoved > 0.002);
+    const isMoving = isNavigating || isTaskWalking || (unit.state === 'attacking' && (hasPath || frameSpeed > 0.08)) || (frameSpeed > 0.06);
     const isStationary = !isMoving && (unit.state === 'idle' || unit.state === 'dead');
 
-    // Check if within genuine combat range of current target
+    // Check if within genuine combat range of current target (derived from UNIT_DEFINITIONS)
     let inRangeOfTarget = false;
     if (unit.targetEntityId) {
       const targetPos = entityPosMap
@@ -1532,7 +1682,8 @@ export class GameRenderer {
         : this.findEntityPosition(unit.targetEntityId, units, buildings);
       if (targetPos) {
         const d = Math.hypot(targetPos.x - group.position.x, targetPos.z - group.position.z);
-        const maxRange = unit.type === 'siege_unit' ? 12.0 : unit.type === 'dragon' ? 10.0 : unit.type === 'ranged_infantry' ? 8.5 : 2.5;
+        const udef = UNIT_DEFINITIONS[unit.type];
+        const maxRange = (udef?.attackRange ?? 1.2) + (unit.type === 'ranged_infantry' ? 2.0 : 1.5);
         inRangeOfTarget = d <= maxRange;
       }
     }
@@ -2323,11 +2474,14 @@ export class GameRenderer {
     if (!attackerPos) return;
 
     if (attackerType === 'dragon') {
-      // Multi-fireball burst stream!
+      // Multi-fireball burst stream driven inside render loop (cleared cleanly on match reset!)
+      const nowMs = performance.now();
       for (let i = 0; i < 3; i++) {
-        setTimeout(() => {
-          this.spawnFireBreathParticle(attackerPos!, targetPos);
-        }, i * 65);
+        this.pendingDragonBreaths.push({
+          fireAt: nowMs + i * 65,
+          attackerPos: attackerPos.clone(),
+          targetPos: targetPos.clone()
+        });
       }
       this.spawnExplosion(targetPos, 0xff3300, 1.4);
     } else if (attackerType === 'ranged_infantry') {
@@ -2550,13 +2704,25 @@ export class GameRenderer {
   }
 
   public render(dt: number): void {
+    if (!this.webglAvailable || !this.renderer || this.webglLost) return;
     // Animate order markers
     const now = performance.now();
+
+    // Drain scheduled dragon firebreath bursts inside render loop (no orphaned setTimeouts!)
+    for (let i = this.pendingDragonBreaths.length - 1; i >= 0; i--) {
+      const pending = this.pendingDragonBreaths[i];
+      if (now >= pending.fireAt) {
+        this.spawnFireBreathParticle(pending.attackerPos, pending.targetPos);
+        this.pendingDragonBreaths.splice(i, 1);
+      }
+    }
+
     for (let i = this.orderMarkers.length - 1; i >= 0; i--) {
       const marker = this.orderMarkers[i];
       const elapsed = now - marker.createdAt;
       if (elapsed > marker.duration) {
         this.scene.remove(marker.mesh);
+        this.disposeObject3D(marker.mesh);
         this.orderMarkers.splice(i, 1);
       } else {
         const scale = 1.0 + (elapsed / marker.duration) * 0.8;
@@ -2573,6 +2739,7 @@ export class GameRenderer {
         p.progress = 1.0;
         if (p.onHit) p.onHit();
         this.scene.remove(p.mesh);
+        this.disposeObject3D(p.mesh);
         this.visualProjectiles.splice(i, 1);
       } else {
         const t = p.progress;
@@ -2611,6 +2778,7 @@ export class GameRenderer {
       const t = elapsed / eff.duration;
       if (t >= 1.0) {
         this.scene.remove(eff.mesh);
+        this.disposeObject3D(eff.mesh);
         this.visualEffects.splice(i, 1);
       } else {
         if (eff.update) eff.update(t);
@@ -2651,6 +2819,7 @@ export class GameRenderer {
       const elapsed = now - scar.createdAt;
       if (elapsed > scar.maxLifetime) {
         this.scene.remove(scar.mesh);
+        this.disposeObject3D(scar.mesh);
         this.groundScars.splice(i, 1);
       } else if (elapsed > 25000) {
         const fadeProgress = (elapsed - 25000) / (scar.maxLifetime - 25000);
@@ -2664,12 +2833,13 @@ export class GameRenderer {
       const elapsed = now - remains.createdAt;
       if (elapsed > remains.maxLifetime) {
         this.scene.remove(remains.group);
+        this.disposeObject3D(remains.group);
         this.battlefieldRemains.splice(i, 1);
       } else if (elapsed > 35000) {
         const sinkProgress = (elapsed - 35000) / (remains.maxLifetime - 35000);
         remains.group.position.y = remains.baseElevation + 0.015 - sinkProgress * 0.25;
         remains.group.traverse(child => {
-          if (child instanceof THREE.Mesh && child.material) {
+          if (child instanceof THREE.Mesh && child.material && !child.material.userData?.shared) {
             child.material.transparent = true;
             child.material.opacity = Math.max(0, 1.0 - sinkProgress);
           }
@@ -2700,6 +2870,16 @@ export class GameRenderer {
     this.terrainMesh?.update(now * 0.001, dt);
     this.updateDayNightCycle(now * 0.001);
     this.cameraController.update(dt);
+
+    // Texel-snapped directional sun shadow frustum tracking the camera target (crisp shadows across 400x400 maps!)
+    if (this.shadowEnabled) {
+      const snap = 2.0;
+      const focusX = Math.round(this.cameraController.target.x / snap) * snap;
+      const focusZ = Math.round(this.cameraController.target.z / snap) * snap;
+      this.sunLight.target.position.set(focusX, 0, focusZ);
+      this.sunLight.position.set(focusX - 70, this.sunLight.position.y, focusZ - 50);
+    }
+
     this.renderer.render(this.scene, this.camera);
   }
 

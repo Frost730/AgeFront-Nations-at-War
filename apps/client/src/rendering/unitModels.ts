@@ -7,260 +7,92 @@ import { getWoodPlankTexture } from './proceduralTextures.js';
  * 3D models with historical arms, armor, articulated skeletal pivots,
  * and high-fidelity PBR materials.
  */
+const unitSharedNeutralCache = new Map<string, THREE.Material>();
+const unitTeamPaletteCache = new Map<string, {
+  teamMat: THREE.MeshStandardMaterial;
+  teamDarkMat: THREE.MeshStandardMaterial;
+  teamClothMat: THREE.MeshStandardMaterial;
+  dragonTeamGlowMat: THREE.MeshStandardMaterial;
+}>();
+
+function getCachedNeutralMat<T extends THREE.Material>(key: string, factory: () => T): T {
+  let mat = unitSharedNeutralCache.get(key) as T | undefined;
+  if (!mat) {
+    mat = factory();
+    mat.userData.shared = true;
+    unitSharedNeutralCache.set(key, mat);
+  }
+  return mat;
+}
+
+function getCachedTeamUnitMats(teamColor: string) {
+  let entry = unitTeamPaletteCache.get(teamColor);
+  if (!entry) {
+    const teamCol = new THREE.Color(teamColor);
+    entry = {
+      teamMat: new THREE.MeshStandardMaterial({ color: teamCol, roughness: 0.38, metalness: 0.22, flatShading: false }),
+      teamDarkMat: new THREE.MeshStandardMaterial({ color: teamCol.clone().multiplyScalar(0.65), roughness: 0.45, metalness: 0.18, flatShading: false }),
+      teamClothMat: new THREE.MeshStandardMaterial({ color: teamCol, roughness: 0.82, metalness: 0.04, flatShading: false }),
+      dragonTeamGlowMat: new THREE.MeshStandardMaterial({ color: teamCol, roughness: 0.2, metalness: 0.8, emissive: teamCol.clone().multiplyScalar(0.7), flatShading: true })
+    };
+    Object.values(entry).forEach(m => { m.userData.shared = true; });
+    unitTeamPaletteCache.set(teamColor, entry);
+  }
+  return entry;
+}
+
 export function createUnitModel(unit: UnitData, teamColor: string): THREE.Group {
   const root = new THREE.Group();
   root.position.set(unit.x, 0, unit.y);
 
   // -------------------------------------------------------------
-  // HIGH-FIDELITY PBR HISTORICAL MATERIALS PALETTE
+  // SHARED CACHED PBR HISTORICAL MATERIALS PALETTE (BUG-PERF-004)
   // -------------------------------------------------------------
-  const teamCol = new THREE.Color(teamColor);
-  const teamMat = new THREE.MeshStandardMaterial({
-    color: teamCol,
-    roughness: 0.38,
-    metalness: 0.22,
-    flatShading: false
-  });
-  const teamDarkMat = new THREE.MeshStandardMaterial({
-    color: teamCol.clone().multiplyScalar(0.65),
-    roughness: 0.45,
-    metalness: 0.18,
-    flatShading: false
-  });
-  const teamClothMat = new THREE.MeshStandardMaterial({
-    color: teamCol,
-    roughness: 0.82,
-    metalness: 0.04,
-    flatShading: false
-  });
-  const fleshMat = new THREE.MeshStandardMaterial({
-    color: 0xfbd0b8, // Natural warm skin tone
-    roughness: 0.72,
-    metalness: 0.02,
-    flatShading: false
-  });
-  const hairBrownMat = new THREE.MeshStandardMaterial({
-    color: 0x3d2314,
-    roughness: 0.85,
-    flatShading: false
-  });
-  const steelMat = new THREE.MeshStandardMaterial({
-    color: 0xb0bec5, // Polished tempered steel (Age of Empires II: DE sheen)
-    roughness: 0.18,
-    metalness: 0.92,
-    flatShading: false
-  });
-  const darkIronMat = new THREE.MeshStandardMaterial({
-    color: 0x374151, // Forged dark iron & chainmail rings
-    roughness: 0.42,
-    metalness: 0.82,
-    flatShading: false
-  });
+  const { teamMat, teamDarkMat, teamClothMat, dragonTeamGlowMat } = getCachedTeamUnitMats(teamColor);
+  const fleshMat = getCachedNeutralMat('flesh', () => new THREE.MeshStandardMaterial({ color: 0xfbd0b8, roughness: 0.72, metalness: 0.02, flatShading: false }));
+  const hairBrownMat = getCachedNeutralMat('hairBrown', () => new THREE.MeshStandardMaterial({ color: 0x3d2314, roughness: 0.85, flatShading: false }));
+  const steelMat = getCachedNeutralMat('steel', () => new THREE.MeshStandardMaterial({ color: 0xb0bec5, roughness: 0.18, metalness: 0.92, flatShading: false }));
+  const darkIronMat = getCachedNeutralMat('darkIron', () => new THREE.MeshStandardMaterial({ color: 0x374151, roughness: 0.42, metalness: 0.82, flatShading: false }));
   const ironMat = darkIronMat;
-  const darkStoneMat = new THREE.MeshStandardMaterial({
-    color: 0x475569,
-    roughness: 0.88,
-    flatShading: false
-  });
-  const goldMat = new THREE.MeshStandardMaterial({
-    color: 0xf59e0b, // Royal gilded brass / ornate champion gold
-    roughness: 0.22,
-    metalness: 0.88,
-    flatShading: false
-  });
-  const leatherMat = new THREE.MeshStandardMaterial({
-    color: 0x664228, // Sturdy oiled leather armor & straps
-    roughness: 0.75,
-    metalness: 0.08,
-    flatShading: false
-  });
-  const darkLeatherMat = new THREE.MeshStandardMaterial({
-    color: 0x261914, // Boots, scabbards & belts
-    roughness: 0.82,
-    flatShading: false
-  });
-  const woodTex = getWoodPlankTexture();
-  const woodMat = new THREE.MeshStandardMaterial({
-    map: woodTex,
-    color: 0x7c4a21,
-    roughness: 0.68,
-    metalness: 0.04,
-    flatShading: false
-  });
-  const horseCoatMat = new THREE.MeshStandardMaterial({
-    color: 0x452312, // Rich chestnut / bay equine coat
-    roughness: 0.72,
-    flatShading: false
-  });
-  const whiteHorseMat = new THREE.MeshStandardMaterial({
-    color: 0xe2e8f0, // Pure white warhorse
-    roughness: 0.62,
-    flatShading: false
-  });
-  const canvasMat = new THREE.MeshStandardMaterial({
-    color: 0xfef3c7, // Padded linen & straw
-    roughness: 0.88,
-    flatShading: false
-  });
-
-  // Archer & Royal Guard reference-accurate materials (Units & Character Models reference)
-  const archerGreenTunicMat = new THREE.MeshStandardMaterial({
-    color: 0x3d6628, // Quilted forest-green doublet / gambeson (Silent Quill)
-    roughness: 0.82,
-    metalness: 0.05,
-    flatShading: false
-  });
-  const archerBrownLeatherMat = new THREE.MeshStandardMaterial({
-    color: 0x6e4526, // Hardened leather pauldron, bracers, and back quiver
-    roughness: 0.72,
-    metalness: 0.08,
-    flatShading: false
-  });
-  const archerHairBlondeMat = new THREE.MeshStandardMaterial({
-    color: 0xba9667, // Elven hair
-    roughness: 0.82,
-    flatShading: false
-  });
-  const crimsonVelvetMat = new THREE.MeshStandardMaterial({
-    color: 0x881337, // Royal crimson velvet cloak, arming skirt, and shield field
-    roughness: 0.84,
-    metalness: 0.04,
-    flatShading: false
-  });
-  const crimsonPlumeMat = new THREE.MeshStandardMaterial({
-    color: 0x991b1b, // Helmet comb horsehair plumage
-    roughness: 0.65,
-    metalness: 0.08,
-    flatShading: false
-  });
-  const fletchGoldMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.6 });
-  const fletchGreenMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.6 });
-  const fletchRedMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.6 });
-
-  // Heavy Lancer & Pathfinder Scout reference-accurate materials (Nanite 3D Asset Library)
-  const chainmailMat = new THREE.MeshStandardMaterial({
-    color: 0x64748b, // Interlocking steel mail rings (crinet, fringe)
-    roughness: 0.55,
-    metalness: 0.75,
-    flatShading: true
-  });
-  const darkGothicSteelMat = new THREE.MeshStandardMaterial({
-    color: 0x475569, // Burnished gothic plate armor & rivets
-    roughness: 0.42,
-    metalness: 0.88,
-    flatShading: false
-  });
-  const elvenSilverMat = new THREE.MeshStandardMaterial({
-    color: 0xd6e0ea, // Filigreed elven silver chanfron & peytral
-    roughness: 0.32,
-    metalness: 0.92,
-    flatShading: false
-  });
-  const pathfinderGreenHoodMat = new THREE.MeshStandardMaterial({
-    color: 0x274320, // Deep forest-green ranger hood / cowl (Silent Quill)
-    roughness: 0.85,
-    metalness: 0.04,
-    flatShading: false
-  });
-  const saddleLeatherMat = new THREE.MeshStandardMaterial({
-    color: 0x4a2a16, // Stitched saddle leather
-    roughness: 0.65,
-    metalness: 0.12,
-    flatShading: false
-  });
-  const bedrollCanvasMat = new THREE.MeshStandardMaterial({
-    color: 0xb5a88e, // Rolled scout canvas bedroll & ration baggage
-    roughness: 0.92,
-    metalness: 0.02,
-    flatShading: false
-  });
-
-  // Worker reference-accurate materials (Nanite Utility Character Asset Library)
-  const workerRoughCanvasMat = new THREE.MeshStandardMaterial({
-    color: 0x82735e, // Coarse woven utility tunic canvas
-    roughness: 0.90,
-    metalness: 0.02,
-    flatShading: false
-  });
-  const workerRoughLeatherMat = new THREE.MeshStandardMaterial({
-    color: 0x5a3e26, // Tough work leather apron, jerkin tabs, and pouches
-    roughness: 0.78,
-    metalness: 0.06,
-    flatShading: false
-  });
-  const workerLacesMat = new THREE.MeshStandardMaterial({
-    color: 0x24180f, // Dark rawhide front chest lacing cords
-    roughness: 0.85,
-    flatShading: false
-  });
-  const workerBeardMat = new THREE.MeshStandardMaterial({
-    color: 0x3b2416, // Rugged trimmed laborer beard and mustache
-    roughness: 0.92,
-    flatShading: false
-  });
-  const ironPickMat = new THREE.MeshStandardMaterial({
-    color: 0x47505a, // Hand-forged hardened iron pickaxe head
-    roughness: 0.45,
-    metalness: 0.85,
-    flatShading: false
-  });
-
-  // Dragon materials (Faithfully matching user photo reference)
-  const dragonRedScalesMat = new THREE.MeshStandardMaterial({
-    color: 0x941b1b, // Deep royal volcanic crimson/ruby
-    roughness: 0.52,
-    metalness: 0.15,
-    flatShading: true
-  });
-  const dragonBellyCreamMat = new THREE.MeshStandardMaterial({
-    color: 0xd8c89d, // Chiseled warm ivory / burnished bone ventral plates
-    roughness: 0.55,
-    metalness: 0.08,
-    flatShading: true
-  });
-  const dragonObsidianMat = new THREE.MeshStandardMaterial({
-    color: 0x1c1a20, // Polished dark obsidian/onyx horns, claws, dorsal spikes
-    roughness: 0.32,
-    metalness: 0.25,
-    flatShading: true
-  });
-  const dragonCrestAmberMat = new THREE.MeshStandardMaterial({
-    color: 0xb45309, // Dark amber-bronze brow crest
-    roughness: 0.38,
-    metalness: 0.2,
-    flatShading: true
-  });
-  const dragonEyeMat = new THREE.MeshBasicMaterial({
-    color: 0xffb703 // Molten burning amber-gold predatory eyes
-  });
-  const dragonWingRedMat = new THREE.MeshStandardMaterial({
-    color: 0x821818, // Deep crimson dorsal wing membrane & spars
-    roughness: 0.65,
-    side: THREE.DoubleSide,
-    flatShading: true
-  });
-  const dragonWingCreamMat = new THREE.MeshStandardMaterial({
-    color: 0xb53d2d, // Rich ember-terracotta undertone membrane
-    roughness: 0.7,
-    side: THREE.DoubleSide,
-    flatShading: true
-  });
-  const dragonTeamGlowMat = new THREE.MeshStandardMaterial({
-    color: teamCol,
-    roughness: 0.2,
-    metalness: 0.8,
-    emissive: teamCol.clone().multiplyScalar(0.7),
-    flatShading: true
-  });
+  const darkStoneMat = getCachedNeutralMat('darkStone', () => new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.88, flatShading: false }));
+  const goldMat = getCachedNeutralMat('gold', () => new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.22, metalness: 0.88, flatShading: false }));
+  const leatherMat = getCachedNeutralMat('leather', () => new THREE.MeshStandardMaterial({ color: 0x664228, roughness: 0.75, metalness: 0.08, flatShading: false }));
+  const darkLeatherMat = getCachedNeutralMat('darkLeather', () => new THREE.MeshStandardMaterial({ color: 0x261914, roughness: 0.82, flatShading: false }));
+  const woodMat = getCachedNeutralMat('wood', () => new THREE.MeshStandardMaterial({ map: getWoodPlankTexture(), color: 0x7c4a21, roughness: 0.68, metalness: 0.04, flatShading: false }));
+  const horseCoatMat = getCachedNeutralMat('horseCoat', () => new THREE.MeshStandardMaterial({ color: 0x452312, roughness: 0.72, flatShading: false }));
+  const whiteHorseMat = getCachedNeutralMat('whiteHorse', () => new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.62, flatShading: false }));
+  const canvasMat = getCachedNeutralMat('canvas', () => new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.88, flatShading: false }));
+  const archerGreenTunicMat = getCachedNeutralMat('archerGreen', () => new THREE.MeshStandardMaterial({ color: 0x3d6628, roughness: 0.82, metalness: 0.05, flatShading: false }));
+  const archerBrownLeatherMat = getCachedNeutralMat('archerBrown', () => new THREE.MeshStandardMaterial({ color: 0x6e4526, roughness: 0.72, metalness: 0.08, flatShading: false }));
+  const archerHairBlondeMat = getCachedNeutralMat('archerBlonde', () => new THREE.MeshStandardMaterial({ color: 0xba9667, roughness: 0.82, flatShading: false }));
+  const crimsonVelvetMat = getCachedNeutralMat('crimsonVelvet', () => new THREE.MeshStandardMaterial({ color: 0x881337, roughness: 0.84, metalness: 0.04, flatShading: false }));
+  const crimsonPlumeMat = getCachedNeutralMat('crimsonPlume', () => new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.65, metalness: 0.08, flatShading: false }));
+  const fletchGoldMat = getCachedNeutralMat('fletchGold', () => new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.6 }));
+  const fletchGreenMat = getCachedNeutralMat('fletchGreen', () => new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.6 }));
+  const fletchRedMat = getCachedNeutralMat('fletchRed', () => new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.6 }));
+  const chainmailMat = getCachedNeutralMat('chainmail', () => new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.55, metalness: 0.75, flatShading: true }));
+  const darkGothicSteelMat = getCachedNeutralMat('darkGothicSteel', () => new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.42, metalness: 0.88, flatShading: false }));
+  const elvenSilverMat = getCachedNeutralMat('elvenSilver', () => new THREE.MeshStandardMaterial({ color: 0xd6e0ea, roughness: 0.32, metalness: 0.92, flatShading: false }));
+  const pathfinderGreenHoodMat = getCachedNeutralMat('pathfinderHood', () => new THREE.MeshStandardMaterial({ color: 0x274320, roughness: 0.85, metalness: 0.04, flatShading: false }));
+  const saddleLeatherMat = getCachedNeutralMat('saddleLeather', () => new THREE.MeshStandardMaterial({ color: 0x4a2a16, roughness: 0.65, metalness: 0.12, flatShading: false }));
+  const bedrollCanvasMat = getCachedNeutralMat('bedrollCanvas', () => new THREE.MeshStandardMaterial({ color: 0xb5a88e, roughness: 0.92, metalness: 0.02, flatShading: false }));
+  const workerRoughCanvasMat = getCachedNeutralMat('workerCanvas', () => new THREE.MeshStandardMaterial({ color: 0x82735e, roughness: 0.90, metalness: 0.02, flatShading: false }));
+  const workerRoughLeatherMat = getCachedNeutralMat('workerLeather', () => new THREE.MeshStandardMaterial({ color: 0x5a3e26, roughness: 0.78, metalness: 0.06, flatShading: false }));
+  const workerLacesMat = getCachedNeutralMat('workerLaces', () => new THREE.MeshStandardMaterial({ color: 0x24180f, roughness: 0.85, flatShading: false }));
+  const workerBeardMat = getCachedNeutralMat('workerBeard', () => new THREE.MeshStandardMaterial({ color: 0x3b2416, roughness: 0.92, flatShading: false }));
+  const ironPickMat = getCachedNeutralMat('ironPick', () => new THREE.MeshStandardMaterial({ color: 0x47505a, roughness: 0.45, metalness: 0.85, flatShading: false }));
+  const dragonRedScalesMat = getCachedNeutralMat('dragonRed', () => new THREE.MeshStandardMaterial({ color: 0x941b1b, roughness: 0.52, metalness: 0.15, flatShading: true }));
+  const dragonBellyCreamMat = getCachedNeutralMat('dragonBelly', () => new THREE.MeshStandardMaterial({ color: 0xd8c89d, roughness: 0.55, metalness: 0.08, flatShading: true }));
+  const dragonObsidianMat = getCachedNeutralMat('dragonObsidian', () => new THREE.MeshStandardMaterial({ color: 0x1c1a20, roughness: 0.32, metalness: 0.25, flatShading: true }));
+  const dragonCrestAmberMat = getCachedNeutralMat('dragonCrest', () => new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.38, metalness: 0.2, flatShading: true }));
+  const dragonEyeMat = getCachedNeutralMat('dragonEye', () => new THREE.MeshBasicMaterial({ color: 0xffb703 }));
+  const dragonWingRedMat = getCachedNeutralMat('dragonWingRed', () => new THREE.MeshStandardMaterial({ color: 0x821818, roughness: 0.65, side: THREE.DoubleSide, flatShading: true }));
+  const dragonWingCreamMat = getCachedNeutralMat('dragonWingCream', () => new THREE.MeshStandardMaterial({ color: 0xb53d2d, roughness: 0.7, side: THREE.DoubleSide, flatShading: true }));
   const dragonScalesMat = dragonRedScalesMat;
   const dragonBellyMat = dragonBellyCreamMat;
   const wingMat = dragonWingRedMat;
-  const fireGlowMat = new THREE.MeshBasicMaterial({ color: 0xffbb00 });
-  const boneMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    roughness: 0.45,
-    flatShading: false
-  });
+  const fireGlowMat = getCachedNeutralMat('fireGlow', () => new THREE.MeshBasicMaterial({ color: 0xffbb00 }));
+  const boneMat = getCachedNeutralMat('bone', () => new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, flatShading: false }));
 
   // -------------------------------------------------------------
   // HIGH-POLY ARTICULATED LIMB FACTORIES (AoE Animation Skeletons)

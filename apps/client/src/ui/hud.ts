@@ -34,7 +34,20 @@ export interface HudCallbacks {
   onToggleAutoExplore?: (unitIds: string[], enabled?: boolean) => void;
   onOpenMenu: () => void;
   onTransferResources?: (recipientId: string, resource: ResourceType, amount: number) => void;
+  onDeleteSelected?: () => void;
+  onSendPing?: () => void;
+  onJumpToAlert?: () => void;
 }
+
+const formatCost = (cost: { food?: number; wood?: number; stone?: number; metal?: number; knowledge?: number }): string => {
+  const parts: string[] = [];
+  if (cost.food) parts.push(`${cost.food}F`);
+  if (cost.wood) parts.push(`${cost.wood}W`);
+  if (cost.stone) parts.push(`${cost.stone}S`);
+  if (cost.metal) parts.push(`${cost.metal}G`);
+  if (cost.knowledge) parts.push(`${cost.knowledge}Kn`);
+  return parts.join(' ');
+};
 
 const TECH_DISPLAY_INFO: Record<string, { line1: string; line2?: string }> = {
   forestry_axes: { line1: 'Forestry', line2: 'Axes' },
@@ -139,7 +152,14 @@ export class HudView {
   private ageModalElem: HTMLElement | null = null;
   private coopModalElem: HTMLElement | null = null;
   private techModalElem: HTMLElement | null = null;
+  private techModalAbort: AbortController | null = null;
+  private techGridAbort: AbortController | null = null;
   private lastTechModalSig: string = '';
+  private lastScoreboardUpdate: number = 0;
+  private lastScoreboardSig: string = '';
+  private lastObjectivesSig: string = '';
+  private lastUnitInspectorSig: string = '';
+  private lastUnitInspectorUpdate: number = 0;
   private coopBtnElem!: HTMLElement;
   private allPlayers: PlayerState[] = [];
   private currentPlayer: PlayerState | null = null;
@@ -180,7 +200,13 @@ export class HudView {
     this.rootElem.style.display = 'none';
     if (this.ageModalElem) this.ageModalElem.style.display = 'none';
     if (this.coopModalElem) this.coopModalElem.style.display = 'none';
-    if (this.techModalElem) this.techModalElem.style.display = 'none';
+    if (this.techModalElem) {
+      this.techModalAbort?.abort();
+      this.techModalAbort = null;
+      this.techModalElem.style.display = 'none';
+    }
+    this.techGridAbort?.abort();
+    this.techGridAbort = null;
     if (this.placementBannerElem) this.placementBannerElem.style.display = 'none';
     this.hideResourceHoverTooltip();
   }
@@ -257,11 +283,6 @@ export class HudView {
             <span class="aoe3-worker-pill"><span style="font-size: 9px;">📜</span><span id="worker-knowledge">0</span></span>
             <span id="res-knowledge">0</span>
           </div>
-          <!-- Shipment / Point -->
-          <div style="display: flex; align-items: center; gap: 4px;" title="Imperial Shipments & Era Points">
-            <span style="font-size: 15px;">📦</span>
-            <span id="res-shipments">1</span>
-          </div>
         </div>
       </div>
 
@@ -319,7 +340,13 @@ export class HudView {
     });
 
     quickStrip.querySelector('#quick-btn-formation')?.addEventListener('click', () => {
-      this.showNotification('⚔️ Battle formation set: Line Formation / Aggressive Stance.');
+      if (this.currentContextKey === 'tactics_matrix') {
+        this.currentContextKey = '';
+        this.resetActionMatrixGrid();
+      } else {
+        this.currentContextKey = 'tactics_matrix';
+        this.renderMilitaryTacticsMatrix();
+      }
       soundManager.playClick();
     });
 
@@ -694,12 +721,20 @@ export class HudView {
         this.showNotification('ℹ️ Select a damaged building first.');
       }
     });
-    subBar.querySelector('#aoe3-btn-stance')?.addEventListener('click', () => {
-      this.showNotification('🛡️ Defensive combat stance assumed.');
+    const stanceBtn = subBar.querySelector('#aoe3-btn-stance') as HTMLButtonElement | null;
+    stanceBtn?.addEventListener('click', () => {
+      const order: UnitStance[] = ['aggressive', 'defensive', 'stand_ground'];
+      const next = order[(order.indexOf(this.currentStance) + 1) % order.length];
+      this.setStance(next);
+      stanceBtn.innerHTML = next === 'aggressive' ? '⚔️ aggro' : next === 'defensive' ? '🛡️ defend' : '🛑 hold';
       soundManager.playClick();
     });
     subBar.querySelector('#aoe3-btn-delete')?.addEventListener('click', () => {
-      this.showNotification('ℹ️ Select entity and press Delete to disband.');
+      if (this.callbacks.onDeleteSelected) {
+        this.callbacks.onDeleteSelected();
+      } else {
+        this.showNotification('ℹ️ Select entity and press Delete to disband.');
+      }
       soundManager.playClick();
     });
 
@@ -742,7 +777,6 @@ export class HudView {
     miniHeader.innerHTML = `
       <div id="aoe3-minimap-flag" style="display: flex; align-items: center; gap: 5px; background: rgba(18, 9, 4, 0.85); border: 2px solid #d4af37; border-radius: 4px; padding: 2px 7px; box-shadow: 0 4px 10px rgba(0,0,0,0.8);" title="Player Civilization">
         <span id="aoe3-minimap-flag-icon" style="font-size: 16px;">🇬🇧</span>
-        <span id="aoe3-minimap-shipment" class="cinzel" style="font-size: 12px; font-weight: 800; color: #fef08a;">0</span>
       </div>
       <div id="aoe3-minimap-res-stack" style="display: flex; gap: 6px; background: rgba(14, 7, 3, 0.85); border: 1.5px solid #8c6a34; border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: 700; color: #fef08a;">
         <span title="Population">🏠 <span id="mini-pop">0/15</span></span>
@@ -778,7 +812,15 @@ export class HudView {
       z-index: 5;
     `;
     alertBtn.innerHTML = '⚔️';
-    alertBtn.title = 'Combat Alert';
+    alertBtn.title = 'Jump to Latest Combat Alert';
+    alertBtn.addEventListener('click', () => {
+      if (this.callbacks.onJumpToAlert) {
+        this.callbacks.onJumpToAlert();
+      } else {
+        this.showNotification('ℹ️ No active combat alerts.');
+      }
+      soundManager.playClick();
+    });
     minimapFrame.appendChild(alertBtn);
 
     // Ping Flare Horn on Rim
@@ -801,8 +843,9 @@ export class HudView {
       z-index: 5;
     `;
     pingBtn.innerHTML = '📯';
-    pingBtn.title = 'Signal Flare Ping';
+    pingBtn.title = 'Signal Flare Ping (Allies)';
     pingBtn.addEventListener('click', () => {
+      this.callbacks.onSendPing?.();
       this.showNotification('📯 Signal flare dispatched to allies!');
       soundManager.playClick();
     });
@@ -835,7 +878,8 @@ export class HudView {
     allPlayers?: PlayerState[],
     units?: UnitData[],
     buildings?: BuildingData[],
-    elapsedSec?: number
+    elapsedSec?: number,
+    resourceNodes?: ResourceNodeData[]
   ): void {
     this.currentPlayer = player;
     if (townCentreId) this.townCentreId = townCentreId;
@@ -881,9 +925,30 @@ export class HudView {
     let knowledgeWorkers = 0;
 
     if (units) {
+      const nodeTypeById = new Map<string, string>();
+      if (resourceNodes) {
+        for (const r of resourceNodes) nodeTypeById.set(r.id, r.type);
+      }
+      const bldgTypeById = new Map<string, string>();
+      if (buildings) {
+        for (const b of buildings) bldgTypeById.set(b.id, b.type);
+      }
       for (const u of units) {
-        if (u.ownerId === player.id && u.type === 'worker') {
-          const rType = u.carriedResourceType;
+        if (u.ownerId === player.id && u.type === 'worker' && u.state !== 'dead') {
+          let rType: string | null | undefined = u.carriedResourceType;
+          if (!rType && u.targetEntityId) {
+            if (u.targetEntityId.startsWith('res_wood_')) {
+              rType = 'wood';
+            } else if (nodeTypeById.has(u.targetEntityId)) {
+              rType = nodeTypeById.get(u.targetEntityId);
+            } else {
+              const bt = bldgTypeById.get(u.targetEntityId);
+              if (bt === 'farm') rType = 'food';
+              else if (bt === 'lumber_camp') rType = 'wood';
+              else if (bt === 'quarry') rType = 'stone';
+              else if (bt === 'mining_camp') rType = 'metal';
+            }
+          }
           if (rType === 'food') foodWorkers++;
           else if (rType === 'wood') woodWorkers++;
           else if (rType === 'stone') stoneWorkers++;
@@ -937,56 +1002,68 @@ export class HudView {
       setEl('#aoe3-game-clock', `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`);
     }
 
-    // 7. Scoreboard
+    // 7. Scoreboard (uses authoritative player.stats.score; throttled to 4 Hz or on change)
     if (allPlayers && allPlayers.length > 0) {
       const scoreboardElem = this.rootElem.querySelector('#aoe3-scoreboard-rows');
-      if (scoreboardElem) {
+      const nowMs = performance.now();
+      if (scoreboardElem && nowMs - this.lastScoreboardUpdate >= 250) {
         const scores = allPlayers.map(p => {
-          const pUnits = units ? units.filter(u => u.ownerId === p.id) : [];
-          const pBldgs = buildings ? buildings.filter(b => b.ownerId === p.id) : [];
-          const ageBonus = p.age === 'Kingdom Age' ? 1000 : p.age === 'Imperial Age' ? 2500 : p.age === 'Industrial Age' ? 5000 : 0;
-          const resScore = (p.resources.food + p.resources.wood + p.resources.stone + p.resources.metal + p.resources.knowledge) * 0.2;
-          const score = Math.floor(resScore + pUnits.length * 100 + pBldgs.length * 250 + ageBonus);
-          return { player: p, score };
+          let score = p.stats?.score;
+          if (score === undefined || score === null || !Number.isFinite(score)) {
+            const pUnits = units ? units.filter(u => u.ownerId === p.id && u.state !== 'dead') : [];
+            const pBldgs = buildings ? buildings.filter(b => b.ownerId === p.id && b.hp > 0) : [];
+            const ageBonus = p.age === 'Kingdom Age' ? 1000 : p.age === 'Imperial Age' ? 2500 : p.age === 'Industrial Age' ? 5000 : 0;
+            const resScore = (p.resources.food + p.resources.wood + p.resources.stone + p.resources.metal + p.resources.knowledge) * 0.2;
+            score = Math.floor(resScore + pUnits.length * 100 + pBldgs.length * 250 + ageBonus);
+          }
+          return { player: p, score: Math.floor(score) };
         }).sort((a, b) => b.score - a.score);
 
-        scoreboardElem.innerHTML = scores.map((s, idx) => `
-          <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; background: rgba(0,0,0,0.35); border-left: 3px solid ${s.player.color}; padding: 2px 6px; border-radius: 2px;">
-            <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;">
-              <span style="font-weight: 800; color: #fef08a; font-size: 10px;">${idx + 1}</span>
-              <span style="font-size: 11px;">${civFlags[s.player.civ] || '🛡️'}</span>
-              <strong style="color: ${s.player.id === player.id ? '#67e8f9' : '#f8fafc'}; font-size: 11px;">${escapeHtml(s.player.name)}</strong>
+        const sig = scores.map(s => `${s.player.id}:${s.score}:${s.player.isDefeated ? 1 : 0}`).join('|');
+        if (sig !== this.lastScoreboardSig) {
+          this.lastScoreboardSig = sig;
+          this.lastScoreboardUpdate = nowMs;
+          scoreboardElem.innerHTML = scores.map((s, idx) => `
+            <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; background: rgba(0,0,0,0.35); border-left: 3px solid ${escapeHtml(s.player.color)}; padding: 2px 6px; border-radius: 2px;">
+              <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;">
+                <span style="font-weight: 800; color: #fef08a; font-size: 10px;">${idx + 1}</span>
+                <span style="font-size: 11px;">${civFlags[s.player.civ] || '🛡️'}</span>
+                <strong style="color: ${s.player.id === player.id ? '#67e8f9' : '#f8fafc'}; font-size: 11px;">${escapeHtml(s.player.name)}</strong>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <span style="font-family: monospace; font-weight: 700; color: #fef08a;">${s.score.toLocaleString()}</span>
+                <span style="font-size: 9px; color: ${s.player.team === player.team ? '#4ade80' : '#f87171'};">[${s.player.team === player.team ? '=' : '✕'}]</span>
+              </div>
             </div>
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <span style="font-family: monospace; font-weight: 700; color: #fef08a;">${s.score.toLocaleString()}</span>
-              <span style="font-size: 9px; color: ${s.player.team === player.team ? '#4ade80' : '#f87171'};">[${s.player.team === player.team ? '=' : '✕'}]</span>
-            </div>
-          </div>
-        `).join('');
+          `).join('');
+        }
       }
     }
 
-    // 8. Objectives checkmarks
+    // 8. Objectives checkmarks (dirty-checked)
     const objList = this.rootElem.querySelector('#aoe3-objectives-list');
     if (objList) {
-      const hasWorkers = (units ? units.filter(u => u.ownerId === player.id && u.type === 'worker').length : player.population) >= 3;
+      const hasWorkers = (units ? units.filter(u => u.ownerId === player.id && u.type === 'worker' && u.state !== 'dead').length : player.population) >= 3;
       const hasBarracks = buildings ? buildings.some(b => b.ownerId === player.id && b.type === 'barracks' && b.isConstructed) : false;
       const hasAdvanced = player.age !== 'Founding Age';
-
-      objList.innerHTML = `
-        <div style="display: flex; align-items: flex-start; gap: 6px; color: ${hasWorkers ? '#86efac' : '#e2e8f0'};">
-          <span style="color: ${hasWorkers ? '#22c55e' : '#fef08a'};">${hasWorkers ? '☑' : '▢'}</span>
-          <span>Recruit citizens & gather food and lumber.</span>
-        </div>
-        <div style="display: flex; align-items: flex-start; gap: 6px; color: ${hasBarracks ? '#86efac' : '#e2e8f0'};">
-          <span style="color: ${hasBarracks ? '#22c55e' : '#fef08a'};">${hasBarracks ? '☑' : '▢'}</span>
-          <span>Erect a Barracks to raise armed troops.</span>
-        </div>
-        <div style="display: flex; align-items: flex-start; gap: 6px; color: ${hasAdvanced ? '#86efac' : '#e2e8f0'};">
-          <span style="color: ${hasAdvanced ? '#22c55e' : '#fef08a'};">${hasAdvanced ? '☑' : '▢'}</span>
-          <span>Advance to the next Era at your Town Center.</span>
-        </div>
-      `;
+      const objSig = `${hasWorkers ? 1 : 0}${hasBarracks ? 1 : 0}${hasAdvanced ? 1 : 0}`;
+      if (objSig !== this.lastObjectivesSig) {
+        this.lastObjectivesSig = objSig;
+        objList.innerHTML = `
+          <div style="display: flex; align-items: flex-start; gap: 6px; color: ${hasWorkers ? '#86efac' : '#e2e8f0'};">
+            <span style="color: ${hasWorkers ? '#22c55e' : '#fef08a'};">${hasWorkers ? '☑' : '▢'}</span>
+            <span>Recruit citizens &amp; gather food and lumber.</span>
+          </div>
+          <div style="display: flex; align-items: flex-start; gap: 6px; color: ${hasBarracks ? '#86efac' : '#e2e8f0'};">
+            <span style="color: ${hasBarracks ? '#22c55e' : '#fef08a'};">${hasBarracks ? '☑' : '▢'}</span>
+            <span>Erect a Barracks to raise armed troops.</span>
+          </div>
+          <div style="display: flex; align-items: flex-start; gap: 6px; color: ${hasAdvanced ? '#86efac' : '#e2e8f0'};">
+            <span style="color: ${hasAdvanced ? '#22c55e' : '#fef08a'};">${hasAdvanced ? '☑' : '▢'}</span>
+            <span>Advance to the next Era at your Town Center.</span>
+          </div>
+        `;
+      }
     }
 
     // 9. Co-op Tribute Button
@@ -1032,11 +1109,15 @@ export class HudView {
         return '🏛️';
       } else {
         if (type === 'worker') return '👨‍🌾';
-        if (type === 'swordsman') return '🛡️';
-        if (type === 'archer') return '🏹';
-        if (type === 'knight') return '🏇';
+        if (type === 'scout') return '🧭';
+        if (type === 'basic_infantry' || type === 'swordsman') return '🗡️';
+        if (type === 'spearman') return '🛡️';
+        if (type === 'ranged_infantry' || type === 'archer') return '🏹';
+        if (type === 'cavalry' || type === 'knight') return '🏇';
+        if (type === 'siege_unit' || type === 'catapult') return '🎯';
+        if (type === 'advanced_unit') return '👑';
         if (type === 'dragon') return '🐉';
-        if (type === 'catapult') return '🎯';
+        if (type === 'trade_cart') return '🛒';
         return '⚔️';
       }
     };
@@ -1050,58 +1131,59 @@ export class HudView {
         const owner = this.allPlayers.find(p => p.id === unit.ownerId) || player;
         const hpPercent = Math.max(0, Math.min(100, (unit.hp / unit.maxHp) * 100));
         const hpColor = hpPercent > 50 ? '#22c55e' : hpPercent > 25 ? '#f59e0b' : '#ef4444';
-
-        this.selectionDetailsElem.innerHTML = `
-          <div style="display: flex; flex-direction: column; height: 100%; justify-content: space-between;">
-            <!-- Header: Title & Civ -->
-            <div>
-              <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-                <div>
-                  <div class="cinzel" style="font-weight: 800; font-size: 14px; color: #fef08a; letter-spacing: 0.5px;">${udef.name.toUpperCase()}</div>
-                  <div style="font-size: 11px; color: #cbd5e1; display: flex; align-items: center; gap: 4px;">
-                    <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: ${owner.color};"></span>
-                    <span>${owner.civ.toUpperCase()}</span>
-                    <span style="color: #94a3b8;">(${udef.role})</span>
+        const meleeArmor = udef.meleeArmor ?? 0;
+        const pierceArmor = udef.pierceArmor ?? 0;
+        const unitSig = `${unit.id}|${Math.ceil(unit.hp)}|${unit.maxHp}|${unit.state}|${unit.autoExploring ? 1 : 0}|${unit.carriedResourceType || ''}|${unit.carriedResourceAmount}`;
+        const nowUnitMs = performance.now();
+        if (unitSig !== this.lastUnitInspectorSig || nowUnitMs - this.lastUnitInspectorUpdate >= 250) {
+          this.lastUnitInspectorSig = unitSig;
+          this.lastUnitInspectorUpdate = nowUnitMs;
+          this.selectionDetailsElem.innerHTML = `
+            <div style="display: flex; flex-direction: column; height: 100%; justify-content: space-between;">
+              <div>
+                <div style="display: flex; justify-content: space-between; align-items: flex-start;">
+                  <div>
+                    <div class="cinzel" style="font-weight: 800; font-size: 14px; color: #fef08a; letter-spacing: 0.5px;">${escapeHtml(udef.name.toUpperCase())}</div>
+                    <div style="font-size: 11px; color: #cbd5e1; display: flex; align-items: center; gap: 4px;">
+                      <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: ${escapeHtml(owner.color)};"></span>
+                      <span>${escapeHtml(owner.civ.toUpperCase())}</span>
+                      <span style="color: #94a3b8;">(${escapeHtml(udef.role)})</span>
+                    </div>
+                  </div>
+                  <div style="font-size: 11px; color: ${unit.autoExploring ? '#4ade80' : '#38bdf8'}; font-weight: 700; text-transform: uppercase;">
+                    ● ${unit.autoExploring ? 'AUTO-EXPLORING' : escapeHtml(unit.state)}
                   </div>
                 </div>
-                <div style="font-size: 11px; color: ${unit.autoExploring ? '#4ade80' : '#38bdf8'}; font-weight: 700; text-transform: uppercase;">
-                  ● ${unit.autoExploring ? 'AUTO-EXPLORING' : unit.state}
+
+                <div style="display: flex; align-items: center; gap: 10px; margin-top: 6px;">
+                  <div style="font-size: 11px; font-weight: 700; color: #f87171; display: flex; align-items: center; gap: 3px;">
+                    <span>❤️</span> <span>${Math.ceil(unit.hp)}/${unit.maxHp}</span>
+                  </div>
+                  <div style="flex: 1; height: 6px; background: #331d0d; border: 1px solid #8c6a34; border-radius: 3px; overflow: hidden;">
+                    <div style="width: ${hpPercent}%; height: 100%; background: ${hpColor}; transition: width 0.15s ease;"></div>
+                  </div>
+                  <div style="font-size: 11px; color: #fef08a; font-weight: 700; display: flex; gap: 6px;" title="Melee Armor / Pierce Armor">
+                    <span>🛡️ ${meleeArmor}</span>
+                    <span>🏹 ${pierceArmor}</span>
+                  </div>
                 </div>
               </div>
 
-              <!-- Health & Armor Row -->
-              <div style="display: flex; align-items: center; gap: 10px; margin-top: 6px;">
-                <div style="font-size: 11px; font-weight: 700; color: #f87171; display: flex; align-items: center; gap: 3px;">
-                  <span>❤️</span> <span>${Math.ceil(unit.hp)}/${unit.maxHp}</span>
+              <div style="display: flex; gap: 10px; align-items: center;">
+                <div class="aoe3-portrait-box" style="width: 64px; height: 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; position: relative;">
+                  <span style="font-size: 32px;">${getPortrait(unit.type, false)}</span>
                 </div>
-                <div style="flex: 1; height: 6px; background: #331d0d; border: 1px solid #8c6a34; border-radius: 3px; overflow: hidden;">
-                  <div style="width: ${hpPercent}%; height: 100%; background: ${hpColor}; transition: width 0.15s ease;"></div>
-                </div>
-                <div style="font-size: 11px; color: #fef08a; font-weight: 700; display: flex; gap: 6px;">
-                  <span>🛡️ 4</span>
-                  <span>🎯 20%</span>
+
+                <div style="flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 3px; font-size: 11px; color: #f1f5f9;">
+                  <div>⚔️ Attack: <strong>${udef.damage}</strong></div>
+                  <div>🏹 Range: <strong>${udef.attackRange > 2 ? udef.attackRange : '-'}</strong></div>
+                  <div>🏃 Speed: <strong>${udef.speed}</strong></div>
+                  <div>${unit.carriedResourceAmount > 0 ? `📦 Carrying: <strong style="color: #4ade80;">${unit.carriedResourceAmount} ${escapeHtml(unit.carriedResourceType || '')}</strong>` : `👀 Vision: <strong>${udef.visionRange}</strong>`}</div>
                 </div>
               </div>
             </div>
-
-            <!-- Body: Portrait on left + Combat & Gather Stats on right -->
-            <div style="display: flex; gap: 10px; align-items: center;">
-              <!-- Portrait Box -->
-              <div class="aoe3-portrait-box" style="width: 64px; height: 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; position: relative;">
-                <span style="font-size: 32px;">${getPortrait(unit.type, false)}</span>
-                <span style="position: absolute; bottom: 2px; font-size: 9px; font-weight: 800; color: #fef08a; background: rgba(0,0,0,0.6); padding: 0 4px; border-radius: 2px;">LVL 1</span>
-              </div>
-
-              <!-- Stat Lines -->
-              <div style="flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 3px; font-size: 11px; color: #f1f5f9;">
-                <div>⚔️ Hand: <strong>${udef.damage}</strong></div>
-                <div>🏹 Range: <strong>${udef.attackRange > 2 ? udef.attackRange : '-'}</strong></div>
-                <div>🏃 Speed: <strong>${udef.speed}</strong></div>
-                <div>${unit.carriedResourceAmount > 0 ? `📦 Carrying: <strong style="color: #4ade80;">${unit.carriedResourceAmount} ${unit.carriedResourceType}</strong>` : `👀 Vision: <strong>14</strong>`}</div>
-              </div>
-            </div>
-          </div>
-        `;
+          `;
+        }
 
         if (unit.type === 'worker' && unit.ownerId === player.id) {
           const targetKey = `worker_matrix_${player.age}`;
@@ -1505,6 +1587,8 @@ export class HudView {
   }
 
   private resetActionMatrixGrid(): void {
+    this.techGridAbort?.abort();
+    this.techGridAbort = null;
     this.actionMatrixElem.style.display = 'grid';
     this.actionMatrixElem.style.gridTemplateColumns = 'repeat(5, 1fr)';
     this.actionMatrixElem.style.gridTemplateRows = 'repeat(3, 1fr)';
@@ -1520,20 +1604,27 @@ export class HudView {
   private renderWorkerBuildMatrix(player: PlayerState): void {
     this.resetActionMatrixGrid();
 
-    const buildingsToOffer: { type: BuildingType; label: string; icon: string; costText: string }[] = [
-      { type: 'house', label: 'House', icon: '🏠', costText: '60W' },
-      { type: 'farm', label: 'Farm', icon: '🌾', costText: '75W' },
-      { type: 'lumber_camp', label: 'Lumber', icon: '🪵', costText: '80W' },
-      { type: 'quarry', label: 'Quarry', icon: '🪨', costText: '80W 20S' },
-      { type: 'mining_camp', label: 'Mining', icon: '🪙', costText: '90W 25S' },
-      { type: 'barracks', label: 'Barracks', icon: '⚔️', costText: '120W 30S' },
-      { type: 'archery_range', label: 'Archery', icon: '🏹', costText: '140W 40S' },
-      { type: 'stable', label: 'Stable', icon: '🐎', costText: '150W 50S' },
-      { type: 'workshop', label: 'Workshop', icon: '⚙️', costText: '200W 100S' },
-      { type: 'research_hall', label: 'Academy', icon: '📜', costText: '120W 60S' },
-      { type: 'watchtower', label: 'Tower', icon: '🗼', costText: '60W 120S' },
-      { type: 'fort', label: 'Fortress', icon: '🏰', costText: '180W 350S' }
-    ];
+    const buildingsToOffer: { type: BuildingType; label: string; icon: string; costText: string }[] = (
+      [
+        ['house', 'House', '🏠'],
+        ['farm', 'Farm', '🌾'],
+        ['lumber_camp', 'Lumber', '🪵'],
+        ['quarry', 'Quarry', '🪨'],
+        ['mining_camp', 'Mining', '🪙'],
+        ['barracks', 'Barracks', '⚔️'],
+        ['archery_range', 'Archery', '🏹'],
+        ['stable', 'Stable', '🐎'],
+        ['workshop', 'Workshop', '⚙️'],
+        ['research_hall', 'Academy', '📜'],
+        ['watchtower', 'Tower', '🗼'],
+        ['fort', 'Fortress', '🏰']
+      ] as [BuildingType, string, string][]
+    ).map(([type, label, icon]) => ({
+      type,
+      label,
+      icon,
+      costText: formatCost(BUILDING_DEFINITIONS[type].cost)
+    }));
 
     const hotkeys = ['Q', 'E', 'R', 'T', 'Y', 'F', 'G', 'H', 'Z', 'X', 'C', 'V'];
 
@@ -1608,15 +1699,15 @@ export class HudView {
     
     // If Market: train Trade Cart + Commodity Trading
     if (bldg.type === 'market') {
-      this.createTrainUnitButton(bldg, 'trade_cart', 'Trade Cart', '🛒', '50F 50W', 'Q', player);
+      this.createTrainUnitButton(bldg, 'trade_cart', 'Trade Cart', '🛒', formatCost(UNIT_DEFINITIONS.trade_cart.cost), 'Q', player);
 
       const trades: { label: string; icon: string; buy: ResourceType; sell: ResourceType; buyAmt: number; sellAmt: number; hotkey: string }[] = [
-        { label: 'Buy Food', icon: '🌾', buy: 'food', sell: 'wood', buyAmt: 100, sellAmt: 120, hotkey: 'E' },
-        { label: 'Buy Wood', icon: '🪵', buy: 'wood', sell: 'food', buyAmt: 100, sellAmt: 120, hotkey: 'E' },
-        { label: 'Buy Stone', icon: '🪨', buy: 'stone', sell: 'wood', buyAmt: 100, sellAmt: 130, hotkey: 'R' },
-        { label: 'Buy Gold', icon: '🪙', buy: 'metal', sell: 'wood', buyAmt: 100, sellAmt: 150, hotkey: 'T' },
-        { label: 'Sell Gold', icon: '💰', buy: 'food', sell: 'metal', buyAmt: 140, sellAmt: 100, hotkey: 'A' },
-        { label: 'Sell Stone', icon: '🧱', buy: 'food', sell: 'stone', buyAmt: 120, sellAmt: 100, hotkey: 'S' }
+        { label: 'Buy Food', icon: '🌾', buy: 'food', sell: 'wood', buyAmt: 100, sellAmt: 135, hotkey: 'E' },
+        { label: 'Buy Wood', icon: '🪵', buy: 'wood', sell: 'food', buyAmt: 100, sellAmt: 135, hotkey: 'R' },
+        { label: 'Buy Stone', icon: '🪨', buy: 'stone', sell: 'wood', buyAmt: 100, sellAmt: 162, hotkey: 'T' },
+        { label: 'Buy Gold', icon: '🪙', buy: 'metal', sell: 'wood', buyAmt: 100, sellAmt: 203, hotkey: 'Y' },
+        { label: 'Sell Gold', icon: '💰', buy: 'food', sell: 'metal', buyAmt: 111, sellAmt: 100, hotkey: 'F' },
+        { label: 'Sell Stone', icon: '🧱', buy: 'food', sell: 'stone', buyAmt: 89, sellAmt: 100, hotkey: 'G' }
       ];
 
       trades.forEach(t => {
@@ -1648,7 +1739,7 @@ export class HudView {
 
     // If Town Centre: train worker, train scout (max 3), advance age, summon dragon
     if (bldg.type === 'town_centre') {
-      this.createTrainUnitButton(bldg, 'worker', 'Worker', '👨‍🌾', '50 Food', 'Q', player);
+      this.createTrainUnitButton(bldg, 'worker', 'Worker', '👨‍🌾', formatCost(UNIT_DEFINITIONS.worker.cost), 'Q', player);
 
       // Pathfinder Scout with max 3 limit
       const livingScouts = this.allUnits.filter(
@@ -1679,7 +1770,7 @@ export class HudView {
         });
         this.actionMatrixElem.appendChild(maxScoutBtn);
       } else {
-        this.createTrainUnitButton(bldg, 'scout', 'Scout', '🧭', '70F 20W', 'C', player);
+        this.createTrainUnitButton(bldg, 'scout', 'Scout', '🧭', formatCost(UNIT_DEFINITIONS.scout.cost), 'C', player);
       }
 
       // Advance Age Button (Interactive Queue & Advancement)
@@ -1733,62 +1824,47 @@ export class HudView {
             return;
           }
 
-          // Directly queue Age Advancement in selected Town Centre
-          bldg.productionQueue.push({
-            id: `client_age_${ageReq.nextAge}`,
-            itemType: ageReq.nextAge!,
-            category: 'age',
-            progress: 0,
-            totalTime: ageReq.researchTime
-          });
-          player.resources.food = Math.max(0, player.resources.food - ageReq.cost.food);
-          player.resources.wood = Math.max(0, player.resources.wood - ageReq.cost.wood);
-          player.resources.stone = Math.max(0, player.resources.stone - ageReq.cost.stone);
-          player.resources.metal = Math.max(0, player.resources.metal - ageReq.cost.metal);
-          player.resources.knowledge = Math.max(0, player.resources.knowledge - ageReq.cost.knowledge);
-
           this.callbacks.onAdvanceAge(bldg.id);
           soundManager.playAgeUp();
-          this.showNotification(`👑 Advancing civilization to ${ageReq.nextAge} queued in Town Centre!`);
-          this.renderBuildingActionMatrix(bldg, player);
+          this.showNotification(`👑 Requested advancement to ${ageReq.nextAge} at Town Centre.`);
         });
         this.actionMatrixElem.appendChild(ageBtn);
       }
 
       // If Imperial or Industrial Age, summon War Dragon (Hotkey R)
       if (player.age === 'Imperial Age' || player.age === 'Industrial Age') {
-        this.createTrainUnitButton(bldg, 'dragon', 'War Dragon', '🐉', '250F 250G', 'R', player);
+        this.createTrainUnitButton(bldg, 'dragon', 'War Dragon', '🐉', formatCost(UNIT_DEFINITIONS.dragon.cost), 'R', player);
       }
     }
 
     // Barracks Units
     if (bldg.type === 'barracks') {
-      this.createTrainUnitButton(bldg, 'basic_infantry', 'Infantry', '⚔️', '60F 20G', 'Q', player);
-      this.createTrainUnitButton(bldg, 'spearman', 'Spearman', '🛡️', '50F 20W', 'E', player);
+      this.createTrainUnitButton(bldg, 'basic_infantry', 'Infantry', '⚔️', formatCost(UNIT_DEFINITIONS.basic_infantry.cost), 'Q', player);
+      this.createTrainUnitButton(bldg, 'spearman', 'Spearman', '🛡️', formatCost(UNIT_DEFINITIONS.spearman.cost), 'E', player);
       if (player.age === 'Imperial Age' || player.age === 'Industrial Age') {
-        this.createTrainUnitButton(bldg, 'advanced_unit', 'Royal Guard', '👑', '120F 120G', 'R', player);
+        this.createTrainUnitButton(bldg, 'advanced_unit', 'Royal Guard', '👑', formatCost(UNIT_DEFINITIONS.advanced_unit.cost), 'R', player);
       }
     }
 
     // Archery Range Units
     if (bldg.type === 'archery_range') {
-      this.createTrainUnitButton(bldg, 'ranged_infantry', 'Archer', '🏹', '40W 30G', 'Q', player);
+      this.createTrainUnitButton(bldg, 'ranged_infantry', 'Archer', '🏹', formatCost(UNIT_DEFINITIONS.ranged_infantry.cost), 'Q', player);
     }
 
     // Stable Units
     if (bldg.type === 'stable') {
-      this.createTrainUnitButton(bldg, 'cavalry', 'Knight', '🏇', '80F 70G', 'Q', player);
+      this.createTrainUnitButton(bldg, 'cavalry', 'Knight', '🏇', formatCost(UNIT_DEFINITIONS.cavalry.cost), 'Q', player);
     }
 
     // Siege Workshop Units
     if (bldg.type === 'workshop') {
-      this.createTrainUnitButton(bldg, 'siege_unit', 'Catapult', '🎯', '150W 100S', 'Q', player);
+      this.createTrainUnitButton(bldg, 'siege_unit', 'Catapult', '🎯', formatCost(UNIT_DEFINITIONS.siege_unit.cost), 'Q', player);
     }
 
     // Fort / Roost: War Dragon
     if (bldg.type === 'fort') {
-      this.createTrainUnitButton(bldg, 'advanced_unit', 'Royal Guard', '🛡️', '120F 120G', 'Q', player);
-      this.createTrainUnitButton(bldg, 'dragon', 'War Dragon', '🐉', '250F 250G', 'R', player);
+      this.createTrainUnitButton(bldg, 'advanced_unit', 'Royal Guard', '🛡️', formatCost(UNIT_DEFINITIONS.advanced_unit.cost), 'Q', player);
+      this.createTrainUnitButton(bldg, 'dragon', 'War Dragon', '🐉', formatCost(UNIT_DEFINITIONS.dragon.cost), 'R', player);
     }
 
     // Research Hall: Technologies
@@ -1863,7 +1939,10 @@ export class HudView {
         gridContainer.scrollTop += e.deltaY;
       }, { passive: false });
 
-      // Drag-to-scroll support for grid container
+      // Drag-to-scroll support for grid container (cleaned up on re-render/reset)
+      this.techGridAbort?.abort();
+      this.techGridAbort = new AbortController();
+      const gridSignal = this.techGridAbort.signal;
       let isDraggingGrid = false;
       let gridStartY = 0;
       let gridStartScroll = 0;
@@ -1872,15 +1951,15 @@ export class HudView {
         isDraggingGrid = true;
         gridStartY = e.clientY;
         gridStartScroll = gridContainer.scrollTop;
-      });
+      }, { signal: gridSignal });
       window.addEventListener('mousemove', (e) => {
         if (!isDraggingGrid) return;
         const dy = e.clientY - gridStartY;
         gridContainer.scrollTop = gridStartScroll - dy;
-      });
+      }, { signal: gridSignal });
       window.addEventListener('mouseup', () => {
         isDraggingGrid = false;
-      });
+      }, { signal: gridSignal });
 
       // Filter techs
       const allTechs = Object.values(TECHNOLOGIES).filter(t => !curPlayer.researchedTechs.includes(t.id));
@@ -2128,23 +2207,7 @@ export class HudView {
         tempKnowledge -= udef.cost.knowledge;
         tempPop += udef.populationCost;
 
-        // Optimistically deduct on client player object so rapid sequential clicks don't desync before server tick
-        p.resources.food = Math.max(0, p.resources.food - udef.cost.food);
-        p.resources.wood = Math.max(0, p.resources.wood - udef.cost.wood);
-        p.resources.stone = Math.max(0, p.resources.stone - udef.cost.stone);
-        p.resources.metal = Math.max(0, p.resources.metal - udef.cost.metal);
-        p.resources.knowledge = Math.max(0, p.resources.knowledge - udef.cost.knowledge);
-        p.population += udef.populationCost;
-
         const targetBldg = availableBldgs[0];
-        targetBldg.productionQueue.push({
-          id: `client_q_${Date.now()}_${i}`,
-          itemType: unitType,
-          category: 'unit',
-          progress: 0,
-          totalTime: udef.trainingTime
-        });
-
         this.callbacks.onTrainUnit(targetBldg.id, unitType);
         trainedCount++;
       }
@@ -2753,6 +2816,8 @@ export class HudView {
 
   public toggleTechTreeModal(): void {
     if (this.techModalElem) {
+      this.techModalAbort?.abort();
+      this.techModalAbort = null;
       this.techModalElem.remove();
       this.techModalElem = null;
       this.lastTechModalSig = '';
@@ -3141,8 +3206,10 @@ export class HudView {
         isDragging = false;
       };
 
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
+      this.techModalAbort?.abort();
+      this.techModalAbort = new AbortController();
+      window.addEventListener('mousemove', onMouseMove, { signal: this.techModalAbort.signal });
+      window.addEventListener('mouseup', onMouseUp, { signal: this.techModalAbort.signal });
     }
 
     this.bindTechModalResearchButtons(activeHall, player);

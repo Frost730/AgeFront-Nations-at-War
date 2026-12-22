@@ -13,143 +13,58 @@ import {
  * 3D architectural models with historical masonry, half-timbering, tile roofs,
  * animated props, and high-fidelity PBR materials.
  */
+const bldgNeutralMatCache = new Map<string, THREE.Material>();
+const bldgTeamMatCache = new Map<string, { teamMat: THREE.MeshStandardMaterial; teamDarkMat: THREE.MeshStandardMaterial }>();
+
+function getBldgMat<T extends THREE.Material>(key: string, factory: () => T): T {
+  let mat = bldgNeutralMatCache.get(key) as T | undefined;
+  if (!mat) {
+    mat = factory();
+    mat.userData.shared = true;
+    bldgNeutralMatCache.set(key, mat);
+  }
+  return mat;
+}
+
+function getBldgTeamMats(teamColor: string) {
+  let entry = bldgTeamMatCache.get(teamColor);
+  if (!entry) {
+    const teamCol = new THREE.Color(teamColor);
+    entry = {
+      teamMat: new THREE.MeshStandardMaterial({ color: teamCol, roughness: 0.35, metalness: 0.24, flatShading: false }),
+      teamDarkMat: new THREE.MeshStandardMaterial({ color: teamCol.clone().multiplyScalar(0.68), roughness: 0.45, metalness: 0.2, flatShading: false })
+    };
+    entry.teamMat.userData.shared = true;
+    entry.teamDarkMat.userData.shared = true;
+    bldgTeamMatCache.set(teamColor, entry);
+  }
+  return entry;
+}
+
 export function createBuildingModel(bldg: BuildingData, teamColor: string): THREE.Group {
   const root = new THREE.Group();
   root.position.set(bldg.x + bldg.width / 2, 0, bldg.y + bldg.height / 2);
 
   // -------------------------------------------------------------
-  // HIGH-FIDELITY PBR MATERIAL PALETTE (Age of Empires II: DE)
+  // SHARED CACHED PBR MATERIAL PALETTE (BUG-PERF-004)
   // -------------------------------------------------------------
-  const stoneTex = getStoneBrickTexture();
-  const stoneBumpTex = getStoneBrickBumpTexture();
-  const cobblestoneTex = getCobblestoneTexture();
-  const roofTex = getTerracottaRoofTexture();
-  const woodTex = getWoodPlankTexture();
-
-  // Dressed Ashlar Stone & Foundations
-  const stoneMat = new THREE.MeshStandardMaterial({
-    map: stoneTex,
-    bumpMap: stoneBumpTex,
-    bumpScale: 0.04,
-    roughness: 0.76,
-    metalness: 0.08,
-    flatShading: false
-  });
-  const darkStoneMat = new THREE.MeshStandardMaterial({
-    map: cobblestoneTex,
-    bumpScale: 0.05,
-    roughness: 0.84,
-    metalness: 0.12,
-    flatShading: false
-  });
-  const marbleMat = new THREE.MeshStandardMaterial({
-    color: 0xf1f5f9, // Classical polished white marble
-    roughness: 0.32,
-    metalness: 0.12,
-    flatShading: false
-  });
-
-  // Heavy Timber & Wood Planks
-  const timberMat = new THREE.MeshStandardMaterial({
-    map: woodTex,
-    color: 0x54280e, // Dark European weathered oak
-    roughness: 0.8,
-    metalness: 0.05,
-    flatShading: false
-  });
-  const plankWoodMat = new THREE.MeshStandardMaterial({
-    map: woodTex,
-    color: 0x854316, // Hewn pine planks
-    roughness: 0.74,
-    metalness: 0.05,
-    flatShading: false
-  });
-  const lightWoodMat = new THREE.MeshStandardMaterial({
-    map: woodTex,
-    color: 0xb45309, // Light scaffolding timber & fences
-    roughness: 0.7,
-    metalness: 0.04,
-    flatShading: false
-  });
-
-  // Roof Shingles & Clay Tiles
-  const tileRoofMat = new THREE.MeshStandardMaterial({
-    map: roofTex,
-    roughness: 0.5,
-    metalness: 0.08,
-    flatShading: false
-  });
-  const slateRoofMat = new THREE.MeshStandardMaterial({
-    map: roofTex,
-    color: 0x334155, // Blue-grey Welsh slate
-    roughness: 0.46,
-    metalness: 0.18,
-    flatShading: false
-  });
-
-  // Faction Team Color & Accents
-  const teamCol = new THREE.Color(teamColor);
-  const teamMat = new THREE.MeshStandardMaterial({
-    color: teamCol,
-    roughness: 0.35,
-    metalness: 0.24,
-    flatShading: false
-  });
-  const teamDarkMat = new THREE.MeshStandardMaterial({
-    color: teamCol.clone().multiplyScalar(0.68),
-    roughness: 0.45,
-    metalness: 0.2,
-    flatShading: false
-  });
-
-  // Metals & Glows
-  const goldMat = new THREE.MeshStandardMaterial({
-    color: 0xf59e0b, // Polished brass & gilded finials
-    roughness: 0.2,
-    metalness: 0.88,
-    flatShading: false
-  });
-  const ironMat = new THREE.MeshStandardMaterial({
-    color: 0x334155, // Wrought dark iron
-    roughness: 0.4,
-    metalness: 0.82,
-    flatShading: false
-  });
-  const steelMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8, // Polished steel
-    roughness: 0.2,
-    metalness: 0.9,
-    flatShading: false
-  });
-  const canvasMat = new THREE.MeshStandardMaterial({
-    color: 0xfef3c7, // Woven linen canvas & plaster
-    roughness: 0.88,
-    flatShading: false
-  });
-  const darkLeatherMat = new THREE.MeshStandardMaterial({
-    color: 0x3d2212, // Dark tanned leather / dark iron hub
-    roughness: 0.85,
-    metalness: 0.1,
-    flatShading: false
-  });
-  const lanternGlowMat = new THREE.MeshStandardMaterial({
-    color: 0xfbbf24,
-    emissive: 0xf59e0b,
-    emissiveIntensity: 0.95,
-    roughness: 0.2
-  });
-  const fireGlowMat = new THREE.MeshStandardMaterial({
-    color: 0xf97316,
-    emissive: 0xea580c,
-    emissiveIntensity: 1.25,
-    roughness: 0.3
-  });
-  const arcanaCrystalMat = new THREE.MeshStandardMaterial({
-    color: 0x38bdf8,
-    emissive: 0x0284c7,
-    emissiveIntensity: 1.1,
-    roughness: 0.15
-  });
+  const stoneMat = getBldgMat('stone', () => new THREE.MeshStandardMaterial({ map: getStoneBrickTexture(), bumpMap: getStoneBrickBumpTexture(), bumpScale: 0.04, roughness: 0.76, metalness: 0.08, flatShading: false }));
+  const darkStoneMat = getBldgMat('darkStone', () => new THREE.MeshStandardMaterial({ map: getCobblestoneTexture(), bumpScale: 0.05, roughness: 0.84, metalness: 0.12, flatShading: false }));
+  const marbleMat = getBldgMat('marble', () => new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.32, metalness: 0.12, flatShading: false }));
+  const timberMat = getBldgMat('timber', () => new THREE.MeshStandardMaterial({ map: getWoodPlankTexture(), color: 0x54280e, roughness: 0.8, metalness: 0.05, flatShading: false }));
+  const plankWoodMat = getBldgMat('plankWood', () => new THREE.MeshStandardMaterial({ map: getWoodPlankTexture(), color: 0x854316, roughness: 0.74, metalness: 0.05, flatShading: false }));
+  const lightWoodMat = getBldgMat('lightWood', () => new THREE.MeshStandardMaterial({ map: getWoodPlankTexture(), color: 0xb45309, roughness: 0.7, metalness: 0.04, flatShading: false }));
+  const tileRoofMat = getBldgMat('tileRoof', () => new THREE.MeshStandardMaterial({ map: getTerracottaRoofTexture(), roughness: 0.5, metalness: 0.08, flatShading: false }));
+  const slateRoofMat = getBldgMat('slateRoof', () => new THREE.MeshStandardMaterial({ map: getTerracottaRoofTexture(), color: 0x334155, roughness: 0.46, metalness: 0.18, flatShading: false }));
+  const { teamMat, teamDarkMat } = getBldgTeamMats(teamColor);
+  const goldMat = getBldgMat('gold', () => new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.2, metalness: 0.88, flatShading: false }));
+  const ironMat = getBldgMat('iron', () => new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.82, flatShading: false }));
+  const steelMat = getBldgMat('steel', () => new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.2, metalness: 0.9, flatShading: false }));
+  const canvasMat = getBldgMat('canvas', () => new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.88, flatShading: false }));
+  const darkLeatherMat = getBldgMat('darkLeather', () => new THREE.MeshStandardMaterial({ color: 0x3d2212, roughness: 0.85, metalness: 0.1, flatShading: false }));
+  const lanternGlowMat = getBldgMat('lanternGlow', () => new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xf59e0b, emissiveIntensity: 0.95, roughness: 0.2 }));
+  const fireGlowMat = getBldgMat('fireGlow', () => new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 1.25, roughness: 0.3 }));
+  const arcanaCrystalMat = getBldgMat('arcanaCrystal', () => new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 1.1, roughness: 0.15 }));
 
   // Helper for adding hanging lanterns
   const addLantern = (x: number, y: number, z: number) => {

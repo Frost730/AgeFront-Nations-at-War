@@ -1,6 +1,13 @@
 import { MapTile, ResourceNodeData, UnitData, BuildingData, MapType } from '@agefront/shared';
 import { FogOfWar } from './fogOfWar.js';
 
+interface MinimapPing {
+  x: number;
+  y: number;
+  color: string;
+  createdAt: number;
+}
+
 export class Minimap {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -13,6 +20,8 @@ export class Minimap {
   private onNavigate: (x: number, y: number) => void;
   private isMouseDown: boolean = false;
   private lastRenderTime: number = 0;
+  private listenerAbort: AbortController = new AbortController();
+  private pings: MinimapPing[] = [];
 
   constructor(
     container: HTMLElement,
@@ -41,7 +50,6 @@ export class Minimap {
     this.height = this.canvas.height;
     this.ctx = this.canvas.getContext('2d')!;
 
-    // Pre-render static terrain once to off-screen buffer to eliminate thousands of fillRect calls per frame
     this.terrainCanvas = document.createElement('canvas');
     this.terrainCanvas.width = this.width;
     this.terrainCanvas.height = this.height;
@@ -59,7 +67,7 @@ export class Minimap {
         const tile = this.tiles[idx];
         if (!tile) continue;
 
-        let color = '#2d5a27'; // grass
+        let color = '#2d5a27';
         if (mapType === 'highland_kingdom') {
           if (tile.terrain === 'forest') color = '#153118';
           else if (tile.terrain === 'water') color = '#0891b2';
@@ -73,19 +81,18 @@ export class Minimap {
           else if (tile.terrain === 'sand') color = '#b45309';
           else color = '#2d4d22';
         } else if (mapType === 'desert_oasis') {
-          if (tile.terrain === 'forest') color = '#15803d'; // date palms
-          else if (tile.terrain === 'water') color = '#14b8a6'; // emerald turquoise oasis
-          else if (tile.terrain === 'mountain') color = '#c2410c'; // sandstone canyon mesas
-          else if (tile.terrain === 'sand') color = '#eab308'; // golden dunes
+          if (tile.terrain === 'forest') color = '#15803d';
+          else if (tile.terrain === 'water') color = '#14b8a6';
+          else if (tile.terrain === 'mountain') color = '#c2410c';
+          else if (tile.terrain === 'sand') color = '#eab308';
           else color = '#ca8a04';
         } else if (mapType === 'black_forest') {
-          if (tile.terrain === 'forest') color = '#052e16'; // deep dark forest
+          if (tile.terrain === 'forest') color = '#052e16';
           else if (tile.terrain === 'water') color = '#0369a1';
           else if (tile.terrain === 'mountain') color = '#1e293b';
           else if (tile.terrain === 'sand') color = '#451a03';
           else color = '#142610';
         } else {
-          // green_frontier
           if (tile.terrain === 'forest') color = '#193a1c';
           else if (tile.terrain === 'water') color = '#0284c7';
           else if (tile.terrain === 'mountain') color = (tile.elevation || 0) >= 2 ? '#e2e8f0' : '#475569';
@@ -102,7 +109,13 @@ export class Minimap {
     this.setupListeners();
   }
 
+  public addPing(x: number, y: number, color: string = '#facc15'): void {
+    this.pings.push({ x, y, color, createdAt: performance.now() });
+    if (this.pings.length > 10) this.pings.shift();
+  }
+
   private setupListeners(): void {
+    const signal = this.listenerAbort.signal;
     const handleClick = (e: MouseEvent) => {
       const rect = this.canvas.getBoundingClientRect();
       const clickX = e.clientX - rect.left;
@@ -120,17 +133,23 @@ export class Minimap {
     this.canvas.addEventListener('mousedown', (e) => {
       this.isMouseDown = true;
       handleClick(e);
-    });
+    }, { signal });
 
     window.addEventListener('mousemove', (e) => {
       if (this.isMouseDown) {
         handleClick(e);
       }
-    });
+    }, { signal });
 
     window.addEventListener('mouseup', () => {
       this.isMouseDown = false;
-    });
+    }, { signal });
+  }
+
+  public dispose(): void {
+    this.listenerAbort.abort();
+    this.isMouseDown = false;
+    this.canvas.remove();
   }
 
   public render(
@@ -140,23 +159,20 @@ export class Minimap {
     fog: FogOfWar,
     cameraTargetX: number,
     cameraTargetZ: number,
-    myPlayerId: string,
+    _myPlayerId: string,
     myTeam: number
   ): void {
     const now = performance.now();
-    // Throttle minimap refresh to 20 FPS (every 50ms) to preserve main rendering throughput
     if (now - this.lastRenderTime < 45) {
       return;
     }
     this.lastRenderTime = now;
 
-    // 1. Draw Pre-rendered Terrain Base
     this.ctx.drawImage(this.terrainCanvas, 0, 0);
 
     const scaleX = this.width / this.mapWidth;
     const scaleY = this.height / this.mapHeight;
 
-    // 2. Draw Resource Deposits (skip wood since terrain canvas already renders forest in green)
     for (const res of resourceNodes) {
       if (res.amount <= 0 || res.type === 'wood') continue;
       if (!fog.isTileExplored(res.x, res.y)) continue;
@@ -168,23 +184,17 @@ export class Minimap {
       this.ctx.fillRect(res.x * scaleX, res.y * scaleY, scaleX * 1.5, scaleY * 1.5);
     }
 
-    // 3. Draw Buildings
     for (const b of buildings) {
       const isExplored = fog.isTileExplored(b.x + b.width / 2, b.y + b.height / 2);
-
-      // Enemy buildings only visible if currently visible or explored
       if (b.team !== myTeam && !isExplored) continue;
 
       this.ctx.fillStyle = b.team === myTeam ? '#38bdf8' : '#ef4444';
       this.ctx.fillRect(b.x * scaleX, b.y * scaleY, b.width * scaleX, b.height * scaleY);
     }
 
-    // 4. Draw Units
     for (const u of units) {
       if (u.state === 'dead') continue;
       const isVisible = fog.isTileVisible(u.x, u.y);
-
-      // Enemy units only drawn if in visible line of sight
       if (u.team !== myTeam && !isVisible) continue;
 
       this.ctx.fillStyle = u.team === myTeam ? '#60a5fa' : '#f87171';
@@ -193,10 +203,32 @@ export class Minimap {
       this.ctx.fill();
     }
 
-    // 5. Draw Fog Overlay smoothly via pre-rasterized fog canvas (Zero GPU readback stall!)
     this.ctx.drawImage(fog.getCanvas(), 0, 0, this.width, this.height);
 
-    // 6. Draw Isometric Camera View Frustum (Trapezoid matching 3D perspective)
+    // Draw active team signal pings
+    if (this.pings.length > 0) {
+      this.pings = this.pings.filter(p => now - p.createdAt < 4000);
+      for (const ping of this.pings) {
+        const age = (now - ping.createdAt) / 1000;
+        const pulse = (age * 2.2) % 1;
+        const px = ping.x * scaleX;
+        const py = ping.y * scaleY;
+        this.ctx.save();
+        this.ctx.strokeStyle = ping.color;
+        this.ctx.globalAlpha = 1 - pulse;
+        this.ctx.lineWidth = 2;
+        this.ctx.beginPath();
+        this.ctx.arc(px, py, 3 + pulse * 14, 0, Math.PI * 2);
+        this.ctx.stroke();
+        this.ctx.globalAlpha = 1;
+        this.ctx.fillStyle = ping.color;
+        this.ctx.beginPath();
+        this.ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+        this.ctx.fill();
+        this.ctx.restore();
+      }
+    }
+
     const camCenterX = cameraTargetX * scaleX;
     const camCenterY = cameraTargetZ * scaleY;
     const nearW = 16 * scaleX;

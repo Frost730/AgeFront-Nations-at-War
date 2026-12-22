@@ -6,10 +6,13 @@ export interface UnitDefinition {
   description: string;
   role: string;
   producedAt: BuildingType;
+  extraProducedAt?: BuildingType[];
   requiredAge: AgeName;
   cost: Resources;
   trainingTime: number; // in seconds
   hp: number;
+  meleeArmor: number;
+  pierceArmor: number;
   speed: number; // tiles per second
   damage: number;
   attackRange: number; // in tiles
@@ -31,6 +34,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 50, wood: 0, stone: 0, metal: 0, knowledge: 0 },
     trainingTime: 5,
     hp: 45,
+    meleeArmor: 0,
+    pierceArmor: 0,
     speed: 3.2,
     damage: 4,
     attackRange: 1.0,
@@ -48,6 +53,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 70, wood: 20, stone: 0, metal: 0, knowledge: 0 },
     trainingTime: 6,
     hp: 75,
+    meleeArmor: 0,
+    pierceArmor: 1,
     speed: 5.2,
     damage: 6,
     attackRange: 1.1,
@@ -65,6 +72,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 60, wood: 25, stone: 0, metal: 10, knowledge: 0 },
     trainingTime: 8,
     hp: 110,
+    meleeArmor: 2,
+    pierceArmor: 1,
     speed: 3.4,
     damage: 13,
     attackRange: 1.1,
@@ -86,6 +95,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 50, wood: 40, stone: 0, metal: 5, knowledge: 0 },
     trainingTime: 8,
     hp: 95,
+    meleeArmor: 1,
+    pierceArmor: 1,
     speed: 3.3,
     damage: 10,
     attackRange: 1.3,
@@ -107,6 +118,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 40, wood: 60, stone: 0, metal: 15, knowledge: 0 },
     trainingTime: 9,
     hp: 70,
+    meleeArmor: 0,
+    pierceArmor: 1,
     speed: 3.1,
     damage: 14,
     attackRange: 6.5,
@@ -128,6 +141,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 80, wood: 30, stone: 0, metal: 60, knowledge: 0 },
     trainingTime: 11,
     hp: 170,
+    meleeArmor: 2,
+    pierceArmor: 2,
     speed: 4.8,
     damage: 20,
     attackRange: 1.2,
@@ -150,6 +165,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 0, wood: 140, stone: 50, metal: 90, knowledge: 0 },
     trainingTime: 14,
     hp: 140,
+    meleeArmor: 0,
+    pierceArmor: 4,
     speed: 2.1,
     damage: 48,
     attackRange: 10.0,
@@ -166,10 +183,13 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     description: 'Elite royal champion equipped with two-handed halberd, full gothic plate armor, and devastating cleave damage.',
     role: 'Apex Combatant',
     producedAt: 'fort',
+    extraProducedAt: ['barracks'],
     requiredAge: 'Imperial Age',
     cost: { food: 120, wood: 40, stone: 0, metal: 120, knowledge: 20 },
     trainingTime: 14,
     hp: 280,
+    meleeArmor: 4,
+    pierceArmor: 3,
     speed: 3.6,
     damage: 34,
     attackRange: 2.5,
@@ -188,10 +208,13 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     description: 'Majestic flying draconic leviathan that soars over rivers, cliffs, and walls to rain devastating dragonfire from the sky.',
     role: 'Aerial Dominator',
     producedAt: 'fort',
+    extraProducedAt: ['town_centre'],
     requiredAge: 'Imperial Age',
     cost: { food: 150, wood: 40, stone: 0, metal: 120, knowledge: 60 },
     trainingTime: 18,
     hp: 360,
+    meleeArmor: 3,
+    pierceArmor: 3,
     speed: 5.2,
     damage: 42,
     attackRange: 8.5,
@@ -216,6 +239,8 @@ export const UNIT_DEFINITIONS: Record<UnitType, UnitDefinition> = {
     cost: { food: 50, wood: 50, stone: 0, metal: 0, knowledge: 0 },
     trainingTime: 8,
     hp: 100,
+    meleeArmor: 0,
+    pierceArmor: 0,
     speed: 3.4,
     damage: 0,
     attackRange: 0,

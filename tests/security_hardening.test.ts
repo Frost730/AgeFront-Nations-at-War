@@ -140,6 +140,7 @@ describe('Vibe-Coded Security Hardening & Vulnerability Mitigations', () => {
         maxPopulation: 25,
         isAi: false,
         isDefeated: false,
+        isVictorious: false,
         researchedTechs: [],
         resources: { food: 100, wood: 100, stone: 50, metal: 50, knowledge: 0 },
         stats: { score: 100, enemiesDefeated: 0, buildingsConstructed: 1, technologiesResearched: 0, resourcesGathered: { food: 0, wood: 0, stone: 0, metal: 0, knowledge: 0 } }
