@@ -44,6 +44,91 @@ interface VisualEffect {
   update?: (progress: number) => void;
 }
 
+interface EntityLookupEntry {
+  x: number;
+  z: number;
+  minX?: number;
+  maxX?: number;
+  minZ?: number;
+  maxZ?: number;
+}
+
+interface PartRestPose {
+  px: number;
+  py: number;
+  pz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+}
+
+interface UnitAnimState {
+  lastSimX: number;
+  lastSimZ: number;
+  lastSimChangeAt: number;
+  simIntervalMs: number;
+  simVelX: number;
+  simVelZ: number;
+  simSpeed: number;
+  smoothedSpeed: number;
+  frameDistMoved: number;
+  frameSpeed: number;
+  lastMeshX: number;
+  lastMeshZ: number;
+  hasFacingInit: boolean;
+  wasVisible: boolean;
+
+  phaseOffset: number;
+  rateScale: number;
+  walkCycle: number;
+  wheelAngle: number;
+  walkBlend: number;
+  attackBlend: number;
+  workBlend: number;
+  attackPhase: number;
+  workPhase: number;
+  lastAttackHitAt: number;
+  hitPulse: number;
+  isMovingLatched: boolean;
+  wasAttacking: boolean;
+  restPoses: Map<string, PartRestPose>;
+}
+
+function clamp01(t: number): number {
+  return t < 0 ? 0 : t > 1 ? 1 : t;
+}
+
+function smoothstep(t: number): number {
+  const c = clamp01(t);
+  return c * c * (3 - 2 * c);
+}
+
+function easeOutCubic(t: number): number {
+  const c = clamp01(t);
+  const inv = 1 - c;
+  return 1 - inv * inv * inv;
+}
+
+function damp(current: number, target: number, lambda: number, dt: number): number {
+  if (dt <= 0) return current;
+  return current + (target - current) * (1 - Math.exp(-lambda * dt));
+}
+
+function dampAngle(current: number, target: number, lambda: number, dt: number): number {
+  if (dt <= 0) return current;
+  const delta = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+  return current + delta * (1 - Math.exp(-lambda * dt));
+}
+
+function hashUnitId(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
+}
+
 
 function createSelectionDecalTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -617,16 +702,27 @@ export class GameRenderer {
       this.fogOfWar.updateVisibility(units, buildings, myPlayerId, myTeam, hasCartography, civVisionBonus);
     }
 
-    // Fast O(1) position lookup map for all entities
-    const entityPosMap = new Map<string, { x: number; z: number }>();
+    // Fast O(1) position lookup map for all entities (with building bounds for exact edge-range checks)
+    const entityPosMap = new Map<string, EntityLookupEntry>();
     for (let i = 0; i < units.length; i++) {
       const u = units[i];
       if (u.state !== 'dead') entityPosMap.set(u.id, { x: u.x, z: u.y });
     }
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
-      if (b.hp > 0) entityPosMap.set(b.id, { x: b.x + b.width / 2, z: b.y + b.height / 2 });
+      if (b.hp > 0) {
+        entityPosMap.set(b.id, {
+          x: b.x + b.width / 2,
+          z: b.y + b.height / 2,
+          minX: b.x,
+          maxX: b.x + b.width,
+          minZ: b.y,
+          maxZ: b.y + b.height
+        });
+      }
     }
+
+    const nowPerf = performance.now();
 
     // 1. Update Units
     const currentUnitIds = new Set<string>();
@@ -644,26 +740,124 @@ export class GameRenderer {
         group.userData.unitType = unit.type;
         const initGroundY = this.terrainMesh?.getElevationAt(unit.x, unit.y) || 0;
         group.position.set(unit.x, unit.type === 'dragon' ? initGroundY + 2.8 : initGroundY, unit.y);
+        if (unit.facingAngle !== undefined) {
+          group.rotation.y = -unit.facingAngle + Math.PI / 2;
+        }
+        this.getOrCreateUnitAnimState(group, unit, nowPerf, shouldRender);
         this.unitMeshes.set(unit.id, group);
         this.scene.add(group);
       }
 
+      const anim = this.getOrCreateUnitAnimState(group, unit, nowPerf, shouldRender);
       group.visible = shouldRender;
       if (shouldRender) {
-        const nowPerf = performance.now();
-        group.position.x += (unit.x - group.position.x) * Math.min(1.0, 16 * dt);
-        group.position.z += (unit.y - group.position.z) * Math.min(1.0, 16 * dt);
+        const udef = UNIT_DEFINITIONS[unit.type];
+        const maxPredictSpeed = (udef?.speed ?? 3.5) * 1.45;
+
+        // If unit just re-entered fog-of-war vision, snap cleanly so it doesn't streak across screen
+        if (!anim.wasVisible) {
+          group.position.x = unit.x;
+          group.position.z = unit.y;
+          anim.lastSimX = unit.x;
+          anim.lastSimZ = unit.y;
+          anim.lastMeshX = unit.x;
+          anim.lastMeshZ = unit.y;
+          anim.simVelX = 0;
+          anim.simVelZ = 0;
+          anim.simSpeed = 0;
+          anim.smoothedSpeed = 0;
+          anim.lastSimChangeAt = nowPerf;
+          anim.hasFacingInit = false;
+        }
+        anim.wasVisible = true;
+
+        // Velocity estimation from authoritative snapshot updates (smooths 10Hz MP & 20Hz SP ticks)
+        const simDx = unit.x - anim.lastSimX;
+        const simDz = unit.y - anim.lastSimZ;
+        const simJump = Math.hypot(simDx, simDz);
+        if (simJump > 1e-4) {
+          if (simJump > 6.0) {
+            // Teleport / spawn / resync snap
+            group.position.x = unit.x;
+            group.position.z = unit.y;
+            anim.lastMeshX = unit.x;
+            anim.lastMeshZ = unit.y;
+            anim.simVelX = 0;
+            anim.simVelZ = 0;
+            anim.simSpeed = 0;
+            anim.smoothedSpeed = 0;
+          } else {
+            const elapsedMs = Math.max(16, nowPerf - anim.lastSimChangeAt);
+            const rawVx = simDx / (elapsedMs * 0.001);
+            const rawVz = simDz / (elapsedMs * 0.001);
+            const rawMag = Math.hypot(rawVx, rawVz);
+            const scale = rawMag > maxPredictSpeed ? maxPredictSpeed / rawMag : 1;
+            const clampedVx = rawVx * scale;
+            const clampedVz = rawVz * scale;
+            if (elapsedMs <= 260) {
+              anim.simIntervalMs = anim.simIntervalMs * 0.65 + elapsedMs * 0.35;
+              anim.simVelX += (clampedVx - anim.simVelX) * 0.55;
+              anim.simVelZ += (clampedVz - anim.simVelZ) * 0.55;
+            } else {
+              anim.simIntervalMs = 80;
+              anim.simVelX = clampedVx;
+              anim.simVelZ = clampedVz;
+            }
+            anim.simSpeed = Math.hypot(anim.simVelX, anim.simVelZ);
+          }
+          anim.lastSimX = unit.x;
+          anim.lastSimZ = unit.y;
+          anim.lastSimChangeAt = nowPerf;
+        } else {
+          const staleMs = nowPerf - anim.lastSimChangeAt;
+          const staleThreshold = Math.max(130, anim.simIntervalMs * 1.7);
+          if (staleMs > staleThreshold) {
+            anim.simVelX = damp(anim.simVelX, 0, 14, dt);
+            anim.simVelZ = damp(anim.simVelZ, 0, 14, dt);
+            anim.simSpeed = Math.hypot(anim.simVelX, anim.simVelZ);
+          }
+        }
+
+        // Bounded dead-reckoning prediction prevents sawtooth stepping between server/sim snapshots
+        const allowLead = unit.state !== 'idle' && !(unit.state === 'attacking' && anim.simSpeed < 0.08);
+        const leadSec = allowLead ? Math.min(0.11, Math.max(0, (nowPerf - anim.lastSimChangeAt) * 0.001)) : 0;
+        const targetX = unit.x + anim.simVelX * leadSec;
+        const targetZ = unit.y + anim.simVelZ * leadSec;
+
+        group.position.x = damp(group.position.x, targetX, 15, dt);
+        group.position.z = damp(group.position.z, targetZ, 15, dt);
+
+        // Track actual rendered displacement before camera culling so panning back never produces huge jumps
+        const moveDx = group.position.x - anim.lastMeshX;
+        const moveDz = group.position.z - anim.lastMeshZ;
+        anim.frameDistMoved = Math.hypot(moveDx, moveDz);
+        anim.frameSpeed = anim.frameDistMoved / Math.max(0.0001, dt);
+        anim.lastMeshX = group.position.x;
+        anim.lastMeshZ = group.position.z;
+
+        const isNavigating = unit.state === 'moving' || unit.state === 'returning_resources';
+        const rawSpeed = Math.max(
+          Math.min(maxPredictSpeed, anim.frameSpeed),
+          isNavigating ? anim.simSpeed : anim.simSpeed * 0.85
+        );
+        anim.smoothedSpeed = damp(anim.smoothedSpeed, rawSpeed, 10, dt);
 
         const currentGroundElev = this.terrainMesh?.getElevationAt(group.position.x, group.position.z) || 0;
 
         if (unit.type === 'dragon') {
-          // Elevated flight height + smooth hovering wave
-          const hoverOffset = Math.sin(nowPerf * 0.0035 + (unit.id.charCodeAt(unit.id.length - 1) || 0)) * 0.35;
+          // Elevated flight height + smooth hovering wave with per-unit phase offset
+          const hoverOffset = Math.sin(nowPerf * 0.0035 + anim.phaseOffset) * 0.35;
           const targetDragonY = currentGroundElev + 2.8 + hoverOffset;
-          group.position.y += (targetDragonY - group.position.y) * Math.min(1.0, 12 * dt);
+          group.position.y = damp(group.position.y, targetDragonY, 10, dt);
 
           if (unit.facingAngle !== undefined) {
-            group.rotation.y = -unit.facingAngle + Math.PI / 2;
+            const targetYaw = -unit.facingAngle + Math.PI / 2;
+            if (!anim.hasFacingInit) {
+              group.rotation.y = targetYaw;
+              anim.hasFacingInit = true;
+            } else {
+              group.rotation.y = dampAngle(group.rotation.y, targetYaw, 10, dt);
+            }
           }
 
           // Ground shadow / selection ring directly beneath dragon on terrain
@@ -679,11 +873,17 @@ export class GameRenderer {
             this.updateHealthBar(unit.id, this.tempVec2, unit.hp, unit.maxHp, 1.8);
           }
         } else {
-          // Ground units: smoothly and immediately adhere to terrain elevation!
-          group.position.y += (currentGroundElev - group.position.y) * Math.min(1.0, 24 * dt);
+          // Ground units: smoothly adhere to terrain elevation!
+          group.position.y = damp(group.position.y, currentGroundElev, 22, dt);
 
           if (unit.facingAngle !== undefined) {
-            group.rotation.y = -unit.facingAngle + Math.PI / 2;
+            const targetYaw = -unit.facingAngle + Math.PI / 2;
+            if (!anim.hasFacingInit) {
+              group.rotation.y = targetYaw;
+              anim.hasFacingInit = true;
+            } else {
+              group.rotation.y = dampAngle(group.rotation.y, targetYaw, 14, dt);
+            }
           }
 
           // Selection ring resting precisely on terrain
@@ -700,7 +900,9 @@ export class GameRenderer {
         }
 
         // Procedural articulated unit animations for all unit actions & dragon flight/combat
-        this.animateUnitActions(unit, group, nowPerf, dt, units, buildings, entityPosMap);
+        this.animateUnitActions(unit, group, anim, nowPerf, dt, units, buildings, entityPosMap);
+      } else {
+        anim.wasVisible = false;
       }
     }
 
@@ -1638,16 +1840,86 @@ export class GameRenderer {
     return cache.get(name) || null;
   }
 
+  private getOrCreateUnitAnimState(
+    group: THREE.Group,
+    unit: UnitData,
+    nowPerf: number,
+    isVisible: boolean = true
+  ): UnitAnimState {
+    let anim: UnitAnimState | undefined = group.userData.anim;
+    if (!anim) {
+      const h = hashUnitId(unit.id);
+      const restPoses = new Map<string, PartRestPose>();
+      // Snapshot initial factory rest poses once before any animation mutates transforms
+      group.traverse(child => {
+        if (child.name && !restPoses.has(child.name)) {
+          restPoses.set(child.name, {
+            px: child.position.x,
+            py: child.position.y,
+            pz: child.position.z,
+            rx: child.rotation.x,
+            ry: child.rotation.y,
+            rz: child.rotation.z
+          });
+        }
+      });
+
+      anim = {
+        lastSimX: unit.x,
+        lastSimZ: unit.y,
+        lastSimChangeAt: nowPerf,
+        simIntervalMs: 60,
+        simVelX: 0,
+        simVelZ: 0,
+        simSpeed: 0,
+        smoothedSpeed: 0,
+        frameDistMoved: 0,
+        frameSpeed: 0,
+        lastMeshX: group.position.x,
+        lastMeshZ: group.position.z,
+        hasFacingInit: unit.facingAngle !== undefined,
+        wasVisible: isVisible,
+
+        phaseOffset: h * Math.PI * 2,
+        rateScale: 0.94 + h * 0.12,
+        walkCycle: h * Math.PI * 2,
+        wheelAngle: 0,
+        walkBlend: 0,
+        attackBlend: 0,
+        workBlend: 0,
+        attackPhase: 0,
+        workPhase: h,
+        lastAttackHitAt: -10000,
+        hitPulse: 0,
+        isMovingLatched: false,
+        wasAttacking: false,
+        restPoses
+      };
+      group.userData.anim = anim;
+    }
+    return anim;
+  }
+
+  private getPartRest(anim: UnitAnimState, name: string, fallback: PartRestPose): PartRestPose {
+    return anim.restPoses.get(name) || fallback;
+  }
+
   private animateUnitActions(
     unit: UnitData,
     group: THREE.Group,
+    anim: UnitAnimState,
     now: number,
     dt: number,
     units: UnitData[],
     buildings: BuildingData[],
-    entityPosMap?: Map<string, { x: number; z: number }>
+    entityPosMap?: Map<string, EntityLookupEntry>
   ): void {
-    // Skip heavy articulated skeletal math for units outside camera viewpoint (tighter ground distance)
+    // Decay impact impulse even for units outside camera culling
+    if (anim.hitPulse > 0) {
+      anim.hitPulse = Math.max(0, anim.hitPulse - dt * 4.2);
+    }
+
+    // Skip heavy articulated skeletal math for units outside camera viewpoint
     const camTarget = this.cameraController?.target;
     if (camTarget) {
       const dCamSq = (group.position.x - camTarget.x) ** 2 + (group.position.z - camTarget.z) ** 2;
@@ -1657,40 +1929,77 @@ export class GameRenderer {
     }
 
     const time = now * 0.001;
+    const udef = UNIT_DEFINITIONS[unit.type];
+    const attackPeriod = Math.max(0.75, udef?.attackCooldown ?? 1.25);
 
-    // Real Frame-to-Frame Physical Velocity & Movement Detection
-    const lastX = group.userData.lastPosX !== undefined ? group.userData.lastPosX : group.position.x;
-    const lastZ = group.userData.lastPosZ !== undefined ? group.userData.lastPosZ : group.position.z;
-    const dx = group.position.x - lastX;
-    const dz = group.position.z - lastZ;
-    const distMoved = Math.hypot(dx, dz);
-    const frameSpeed = distMoved / Math.max(0.0001, dt);
-    group.userData.lastPosX = group.position.x;
-    group.userData.lastPosZ = group.position.z;
-
-    const hasPath = Boolean(unit.path && unit.path.length > 0);
+    // Hysteresis movement latch eliminates flickering when speed oscillates between snapshots
     const isNavigating = unit.state === 'moving' || unit.state === 'returning_resources';
-    const isTaskWalking = (unit.state === 'gathering' || unit.state === 'building' || unit.state === 'repairing' || unit.state === 'trading') && (hasPath || frameSpeed > 0.08 || distMoved > 0.002);
-    const isMoving = isNavigating || isTaskWalking || (unit.state === 'attacking' && (hasPath || frameSpeed > 0.08)) || (frameSpeed > 0.06);
-    const isStationary = !isMoving && (unit.state === 'idle' || unit.state === 'dead');
+    const hasMotion = isNavigating && anim.simSpeed > 0.08;
+    if (anim.isMovingLatched) {
+      if (!hasMotion && anim.smoothedSpeed < 0.14) anim.isMovingLatched = false;
+    } else {
+      if (hasMotion || anim.smoothedSpeed > 0.28) anim.isMovingLatched = true;
+    }
+    const isMoving = anim.isMovingLatched && unit.state !== 'dead';
 
-    // Check if within genuine combat range of current target (derived from UNIT_DEFINITIONS)
+    // Exact perimeter-aware combat range check (fixes melee units failing to swing at large buildings!)
     let inRangeOfTarget = false;
     if (unit.targetEntityId) {
       const targetPos = entityPosMap
         ? entityPosMap.get(unit.targetEntityId)
         : this.findEntityPosition(unit.targetEntityId, units, buildings);
       if (targetPos) {
-        const d = Math.hypot(targetPos.x - group.position.x, targetPos.z - group.position.z);
-        const udef = UNIT_DEFINITIONS[unit.type];
-        const maxRange = (udef?.attackRange ?? 1.2) + (unit.type === 'ranged_infantry' ? 2.0 : 1.5);
+        let tx = targetPos.x;
+        let tz = targetPos.z;
+        const bounds = targetPos as EntityLookupEntry;
+        if (bounds.minX !== undefined && bounds.maxX !== undefined && bounds.minZ !== undefined && bounds.maxZ !== undefined) {
+          tx = Math.max(bounds.minX, Math.min(bounds.maxX, group.position.x));
+          tz = Math.max(bounds.minZ, Math.min(bounds.maxZ, group.position.z));
+        }
+        const d = Math.hypot(tx - group.position.x, tz - group.position.z);
+        const maxRange = (udef?.attackRange ?? 1.2) + 1.25;
         inRangeOfTarget = d <= maxRange;
       }
     }
 
-    const isAttacking = unit.state === 'attacking' && !isMoving && inRangeOfTarget && !isStationary;
+    const recentHit = now - anim.lastAttackHitAt < (unit.state === 'attacking' ? Math.max(420, attackPeriod * 950) : 320);
+    const isBusyNonCombat =
+      unit.state === 'moving' ||
+      unit.state === 'returning_resources' ||
+      unit.state === 'gathering' ||
+      unit.state === 'building' ||
+      unit.state === 'repairing';
+    const isAttacking =
+      unit.state !== 'dead' &&
+      !isMoving &&
+      ((unit.state === 'attacking' && (inRangeOfTarget || recentHit || anim.simSpeed < 0.08)) ||
+        (recentHit && !isBusyNonCombat));
 
-    // Standard Human Stride & March helpers
+    // Smoothly track continuous blend weights and phase accumulators
+    anim.walkBlend = damp(anim.walkBlend, isMoving ? 1 : 0, isMoving ? 12 : 9, dt);
+    anim.attackBlend = damp(anim.attackBlend, isAttacking ? 1 : 0, isAttacking ? 14 : 9, dt);
+    const isWorking = !isMoving && (unit.state === 'gathering' || unit.state === 'building' || unit.state === 'repairing');
+    anim.workBlend = damp(anim.workBlend, isWorking ? 1 : 0, isWorking ? 12 : 9, dt);
+
+    if (isAttacking) {
+      if (!anim.wasAttacking && anim.attackBlend < 0.2) {
+        anim.attackPhase = 0; // Start cleanly at windup rather than popping mid-swing
+      }
+      anim.attackPhase = (anim.attackPhase + (dt / attackPeriod) * anim.rateScale) % 1.0;
+    }
+    anim.wasAttacking = isAttacking;
+
+    // Advance velocity-matched locomotion cycle
+    if (anim.walkBlend > 0.015) {
+      const baseRate = unit.type === 'cavalry' || unit.type === 'scout'
+        ? Math.min(13.5, Math.max(7.2, anim.smoothedSpeed * 2.45))
+        : unit.type === 'trade_cart'
+          ? Math.min(10.5, Math.max(5.5, anim.smoothedSpeed * 2.5))
+          : Math.min(10.5, Math.max(5.4, anim.smoothedSpeed * 2.65));
+      anim.walkCycle += baseRate * anim.rateScale * dt;
+    }
+
+    // Named articulated pivots
     const lLeg = this.getNamedPart(group, 'left_leg');
     const rLeg = this.getNamedPart(group, 'right_leg');
     const lShin = this.getNamedPart(group, 'left_leg_shin');
@@ -1699,350 +2008,307 @@ export class GameRenderer {
     const rArm = this.getNamedPart(group, 'right_arm');
     const torso = this.getNamedPart(group, 'unit_torso');
 
-    const isHumanoid = unit.type !== 'cavalry' && unit.type !== 'scout' && unit.type !== 'siege_unit' && unit.type !== 'dragon';
+    const isHumanoid =
+      unit.type !== 'cavalry' &&
+      unit.type !== 'scout' &&
+      unit.type !== 'siege_unit' &&
+      unit.type !== 'dragon' &&
+      unit.type !== 'trade_cart';
 
-    // Universal Humanoid Movement Leg March Animation (Fluid Bio-Mechanical Walking Gait)
-    if (isHumanoid) {
-      if (isMoving && !isStationary) {
-        // Dynamic walking cadence driven by actual movement speed (6.4 - 8.5 rad/s)
-        const strideRate = frameSpeed > 0.2 ? Math.min(9.5, Math.max(5.8, frameSpeed * 3.4)) : 6.4;
-        if (group.userData.walkCycle === undefined) group.userData.walkCycle = 0;
-        group.userData.walkCycle += strideRate * dt;
-        const cycle = group.userData.walkCycle;
+    // Target pose registers for unified smooth damping (prevents conflicting multi-writes)
+    const lLegRest = this.getPartRest(anim, 'left_leg', { px: 0, py: 0, pz: 0, rx: 0, ry: 0, rz: 0 });
+    const rLegRest = this.getPartRest(anim, 'right_leg', { px: 0, py: 0, pz: 0, rx: 0, ry: 0, rz: 0 });
+    const lShinRest = this.getPartRest(anim, 'left_leg_shin', { px: 0, py: 0, pz: 0, rx: 0, ry: 0, rz: 0 });
+    const rShinRest = this.getPartRest(anim, 'right_leg_shin', { px: 0, py: 0, pz: 0, rx: 0, ry: 0, rz: 0 });
+    const lArmRest = this.getPartRest(anim, 'left_arm', { px: 0, py: 0, pz: 0, rx: 0, ry: 0, rz: 0 });
+    const torsoRest = this.getPartRest(anim, 'unit_torso', { px: 0, py: 0.44, pz: 0, rx: 0, ry: 0, rz: 0 });
 
-        const strideL = Math.sin(cycle);
-        const strideR = Math.sin(cycle + Math.PI); // Half-cycle phase offset
+    const wb = anim.walkBlend;
+    const cycle = anim.walkCycle;
+    const strideL = Math.sin(cycle);
+    const strideR = Math.sin(cycle + Math.PI);
+    const breath = Math.sin(time * 2.1 + anim.phaseOffset);
 
-        // Hip swing (Upper thigh)
-        if (lLeg) lLeg.rotation.x = strideL * 0.62;
-        if (rLeg) rLeg.rotation.x = strideR * 0.62;
+    let lLegTargetRX = lLegRest.rx + strideL * 0.62 * wb;
+    let rLegTargetRX = rLegRest.rx + strideR * 0.62 * wb;
+    let lShinTargetRX = lShinRest.rx + Math.max(0, -strideL) * 0.85 * wb;
+    let rShinTargetRX = rShinRest.rx + Math.max(0, -strideR) * 0.85 * wb;
+    const lArmSwingScale = unit.type === 'spearman' ? 0.16 : 0.48;
+    const lArmTargetRX = lArmRest.rx - strideL * lArmSwingScale * wb;
+    const lArmTargetRZ = lArmRest.rz + Math.sin(cycle) * (unit.type === 'spearman' ? 0.02 : 0.06) * wb;
 
-        // Knee joint flexion: when swinging backward (push-off & pass), knee bends naturally up to 48°!
-        // When swinging forward to plant the foot, knee straightens smoothly.
-        if (lShin) {
-          lShin.rotation.x = Math.max(0, -strideL) * 0.85;
-        }
-        if (rShin) {
-          rShin.rotation.x = Math.max(0, -strideR) * 0.85;
-        }
-
-        // Arm swing in natural counterbalance to opposite leg
-        if (lArm) {
-          lArm.rotation.x = -strideL * 0.50;
-          lArm.rotation.z = Math.sin(cycle) * 0.06;
-        }
-
-        // Pelvic bobbing & counter-rotation (human walking gait center of mass oscillation)
-        if (torso) {
-          const baseTorsoY = 0.44;
-          // Torso rises at mid-stance (double stride frequency) and dips on heel strike
-          torso.position.y = baseTorsoY + Math.abs(Math.sin(cycle)) * 0.034;
-          torso.rotation.y = -strideL * 0.10; // Torso counter-rotates against hip swing
-          torso.rotation.z = Math.cos(cycle) * 0.028; // Subtle lateral hip sway
-          torso.rotation.x = 0.07; // Natural slight forward march posture
-        }
-      } else {
-        // Natural idle planted footing & relaxed posture - zero leg oscillation when idle!
-        if (lLeg) lLeg.rotation.x = 0;
-        if (rLeg) rLeg.rotation.x = 0;
-        if (lShin) lShin.rotation.x = 0;
-        if (rShin) rShin.rotation.x = 0;
-        if (lArm) {
-          lArm.rotation.x = 0;
-          lArm.rotation.z = Math.PI / 10;
-        }
-        if (torso) {
-          const baseTorsoY = 0.44;
-          torso.position.y = baseTorsoY + Math.sin(time * 2.2) * 0.012;
-          torso.rotation.set(0, 0, 0);
-        }
-      }
-    }
+    let torsoTargetPY = torsoRest.py + breath * 0.011 * (1 - wb) + Math.abs(Math.sin(cycle)) * 0.032 * wb;
+    let torsoTargetPZ = torsoRest.pz;
+    let torsoTargetRX = torsoRest.rx + 0.07 * wb;
+    let torsoTargetRY = torsoRest.ry - strideL * 0.10 * wb;
+    let torsoTargetRZ = torsoRest.rz + Math.cos(cycle) * 0.028 * wb;
+    let torsoLambda = 13;
 
     switch (unit.type) {
       case 'worker': {
         const toolPivot = this.getNamedPart(group, 'tool_pivot');
         if (!toolPivot) break;
+        const rArmRest = this.getPartRest(anim, 'right_arm', { px: 0.18, py: 0.18, pz: 0, rx: 0, ry: 0, rz: 0 });
+        const toolRest = this.getPartRest(anim, 'tool_pivot', { px: 0, py: -0.15, pz: 0.01, rx: 0, ry: 0, rz: 0 });
 
-        const cycle = group.userData.walkCycle || 0;
         const resType = (unit as any).carriedResourceType || 'wood';
         const isWoodTask = unit.state === 'gathering' && resType === 'wood';
         const isFarmTask = unit.state === 'gathering' && resType === 'food';
         const isBuildTask = unit.state === 'building' || unit.state === 'repairing';
 
-        if (isMoving && !isStationary) {
-          // Natural stride arm & pickaxe cadence during walking
-          const strideSwing = Math.sin(cycle);
-          if (rArm) {
-            rArm.rotation.x = strideSwing * 0.35;
-            rArm.rotation.z = -0.10;
-          }
-          toolPivot.rotation.x = strideSwing * 0.12;
+        let rArmRX = rArmRest.rx + strideL * 0.35 * wb;
+        let rArmRY = rArmRest.ry;
+        let rArmRZ = rArmRest.rz - 0.08 * (1 - wb) - 0.10 * wb;
+        let toolRX = toolRest.rx + strideL * 0.12 * wb;
+        let rArmLambda = 12;
 
-          // When carrying resource bundle/basket, lean forward into the weight
-          if (torso && (unit.carriedResourceAmount || 0) > 0) {
-            torso.rotation.x = 0.16; // Weighted laborer posture
-          }
-        } else if (unit.state === 'gathering') {
-          if (isWoodTask) {
-            // Authentic 2-stage wood-chopping swing
-            const chopCycle = (time * 2.2) % 1.0;
-            if (chopCycle < 0.45) {
-              const p = chopCycle / 0.45;
-              if (rArm) rArm.rotation.x = -p * 1.35;
-              toolPivot.rotation.x = -p * 0.55;
-              if (torso) {
-                torso.rotation.x = -p * 0.15;
-                torso.position.y = 0.44 + p * 0.03;
-              }
-            } else if (chopCycle < 0.62) {
-              const p = (chopCycle - 0.45) / 0.17;
-              if (rArm) rArm.rotation.x = -1.35 + p * 2.35;
-              toolPivot.rotation.x = -0.55 + p * 1.25;
-              if (torso) {
-                torso.rotation.x = -0.15 + p * 0.35;
-                torso.position.y = 0.47 - p * 0.06;
-              }
-            } else {
-              const p = (chopCycle - 0.62) / 0.38;
-              if (rArm) rArm.rotation.x = 1.0 - p * 1.0;
-              toolPivot.rotation.x = 0.70 - p * 0.70;
-              if (torso) {
-                torso.rotation.x = 0.20 * (1.0 - p);
-                torso.position.y = 0.41 + p * 0.03;
-              }
-            }
-          } else if (isFarmTask) {
-            // Sickle / foraging reaping action
-            const farmCycle = Math.sin(time * 6);
-            if (rArm) rArm.rotation.x = 0.35 + farmCycle * 0.45;
-            toolPivot.rotation.x = farmCycle * 0.3;
-            if (torso) {
-              torso.position.y = 0.40 + farmCycle * 0.02;
-              torso.rotation.x = 0.32 + farmCycle * 0.08;
-            }
-          } else {
-            // Gold / Stone Mining: Overhead pickaxe drive into the bedrock!
-            const mineCycle = (time * 2.4) % 1.0;
-            if (mineCycle < 0.48) {
-              // High windup over right shoulder
-              const p = mineCycle / 0.48;
-              if (rArm) {
-                rArm.rotation.x = -p * 1.45;
-                rArm.rotation.y = p * 0.25;
-              }
-              toolPivot.rotation.x = -p * 0.45;
-              if (torso) {
-                torso.rotation.x = -p * 0.14;
-                torso.rotation.y = p * 0.18;
-                torso.position.y = 0.44 + p * 0.035;
-              }
-            } else if (mineCycle < 0.66) {
-              // Powerful downward impact!
-              const p = (mineCycle - 0.48) / 0.18;
-              if (rArm) {
-                rArm.rotation.x = -1.45 + p * 2.50;
-                rArm.rotation.y = 0.25 - p * 0.30;
-              }
-              toolPivot.rotation.x = -0.45 + p * 1.30;
-              if (torso) {
-                torso.rotation.x = -0.14 + p * 0.40;
-                torso.rotation.y = 0.18 - p * 0.22;
-                torso.position.y = 0.475 - p * 0.07;
-              }
-            } else {
-              // Impact recoil & lift off rock face
-              const p = (mineCycle - 0.66) / 0.34;
-              if (rArm) {
-                rArm.rotation.x = 1.05 - p * 1.05;
-                rArm.rotation.y = -0.05 * (1.0 - p);
-              }
-              toolPivot.rotation.x = 0.85 - p * 0.85;
-              if (torso) {
-                torso.rotation.x = 0.26 * (1.0 - p);
-                torso.rotation.y = -0.04 * (1.0 - p);
-                torso.position.y = 0.405 + p * 0.035;
-              }
-            }
-          }
-        } else if (isBuildTask) {
-          // Double-tap construction hammer rhythm
-          const hammerCycle = (time * 3.6) % 2.0;
-          let hAngle = 0;
-          if (hammerCycle < 0.32) {
-            hAngle = Math.sin((hammerCycle / 0.32) * Math.PI) * 0.85;
-          } else if (hammerCycle > 0.42 && hammerCycle < 0.74) {
-            hAngle = Math.sin(((hammerCycle - 0.42) / 0.32) * Math.PI) * 0.85;
-          }
-          if (rArm) rArm.rotation.x = 0.25 + hAngle * 0.7;
-          toolPivot.rotation.x = hAngle * 0.8;
-          if (torso) torso.position.y = 0.44 + (hAngle > 0.3 ? -0.03 : 0);
-        } else if (isAttacking) {
-          // Improvised combat pick slash
-          const slash = Math.sin(time * 11);
-          if (rArm) rArm.rotation.x = slash * 1.1;
-          toolPivot.rotation.x = slash * 0.6;
-          if (torso) torso.rotation.y = slash * 0.20;
-        } else {
-          // Idle resting posture
-          if (rArm) rArm.rotation.set(0, 0, -0.08);
-          toolPivot.rotation.set(0, 0, 0);
+        if (wb > 0.1 && (unit.carriedResourceAmount || 0) > 0) {
+          torsoTargetRX += 0.09 * wb;
         }
+
+        if (isWorking) {
+          if (isWoodTask) {
+            anim.workPhase = (anim.workPhase + dt * 1.15 * anim.rateScale) % 1.0;
+            const p = anim.workPhase;
+            let swing = 0;
+            if (p < 0.46) {
+              swing = -smoothstep(p / 0.46);
+            } else if (p < 0.64) {
+              swing = -1 + easeOutCubic((p - 0.46) / 0.18) * 1.85;
+              rArmLambda = 20;
+            } else {
+              swing = 0.85 * (1 - smoothstep((p - 0.64) / 0.36));
+            }
+            rArmRX = rArmRest.rx + swing * 1.25;
+            toolRX = toolRest.rx + swing * 0.65;
+            torsoTargetRX = torsoRest.rx + swing * 0.18;
+            torsoTargetPY = torsoRest.py - swing * 0.028;
+          } else if (isFarmTask) {
+            anim.workPhase = (anim.workPhase + dt * 1.1 * anim.rateScale) % 1.0;
+            const reap = Math.sin(anim.workPhase * Math.PI * 2);
+            rArmRX = rArmRest.rx + 0.35 + reap * 0.42;
+            toolRX = toolRest.rx + reap * 0.28;
+            torsoTargetPY = torsoRest.py - 0.04 + reap * 0.018;
+            torsoTargetRX = torsoRest.rx + 0.30 + reap * 0.07;
+          } else if (isBuildTask) {
+            anim.workPhase = (anim.workPhase + dt * 1.75 * anim.rateScale) % 2.0;
+            let hAngle = 0;
+            if (anim.workPhase < 0.34) {
+              hAngle = Math.sin((anim.workPhase / 0.34) * Math.PI) * 0.85;
+            } else if (anim.workPhase > 0.46 && anim.workPhase < 0.80) {
+              hAngle = Math.sin(((anim.workPhase - 0.46) / 0.34) * Math.PI) * 0.85;
+            }
+            rArmRX = rArmRest.rx + 0.22 + hAngle * 0.72;
+            toolRX = toolRest.rx + hAngle * 0.75;
+            torsoTargetPY = torsoRest.py - hAngle * 0.03;
+            torsoTargetRX = torsoRest.rx + 0.08 + hAngle * 0.10;
+            rArmLambda = 18;
+          } else {
+            // Gold / Stone Mining: smooth eased overhead pickaxe drive
+            anim.workPhase = (anim.workPhase + dt * 1.25 * anim.rateScale) % 1.0;
+            const p = anim.workPhase;
+            let swing = 0;
+            let twist = 0;
+            if (p < 0.48) {
+              const e = smoothstep(p / 0.48);
+              swing = -e;
+              twist = e;
+            } else if (p < 0.66) {
+              const e = easeOutCubic((p - 0.48) / 0.18);
+              swing = -1 + e * 1.9;
+              twist = 1 - e * 1.2;
+              rArmLambda = 20;
+            } else {
+              const e = smoothstep((p - 0.66) / 0.34);
+              swing = 0.9 * (1 - e);
+              twist = -0.2 * (1 - e);
+            }
+            rArmRX = rArmRest.rx + swing * 1.32;
+            rArmRY = rArmRest.ry + twist * 0.24;
+            toolRX = toolRest.rx + swing * 0.72;
+            torsoTargetRX = torsoRest.rx + swing * 0.22;
+            torsoTargetRY = torsoRest.ry + twist * 0.18;
+            torsoTargetPY = torsoRest.py - swing * 0.032;
+          }
+        } else if (isAttacking) {
+          const p = anim.attackPhase;
+          let swing = 0;
+          if (p < 0.36) {
+            swing = -smoothstep(p / 0.36);
+          } else if (p < 0.56) {
+            swing = -1 + easeOutCubic((p - 0.36) / 0.20) * 2.0;
+            rArmLambda = 22;
+          } else {
+            swing = 1.0 - smoothstep((p - 0.56) / 0.44);
+          }
+          const punch = anim.hitPulse * 0.2;
+          rArmRX = rArmRest.rx + swing * 1.1 + punch;
+          toolRX = toolRest.rx + swing * 0.6 + punch * 0.6;
+          torsoTargetRY = torsoRest.ry + swing * 0.22;
+          torsoTargetPZ = torsoRest.pz + Math.max(0, swing) * 0.06;
+        }
+
+        if (rArm) {
+          rArm.rotation.x = damp(rArm.rotation.x, rArmRX, rArmLambda, dt);
+          rArm.rotation.y = damp(rArm.rotation.y, rArmRY, rArmLambda, dt);
+          rArm.rotation.z = damp(rArm.rotation.z, rArmRZ, 12, dt);
+        }
+        toolPivot.rotation.x = damp(toolPivot.rotation.x, toolRX, rArmLambda, dt);
         break;
       }
 
       case 'basic_infantry': {
         const swordPivot = this.getNamedPart(group, 'sword_pivot');
         const shieldPivot = this.getNamedPart(group, 'shield_pivot');
+        const swordRest = this.getPartRest(anim, 'sword_pivot', { px: 0.24, py: 0.48, pz: 0.12, rx: 0, ry: 0, rz: 0 });
+        const shieldRest = this.getPartRest(anim, 'shield_pivot', { px: -0.25, py: 0.48, pz: 0.1, rx: 0, ry: 0, rz: 0 });
+
+        let swordRX = swordRest.rx;
+        let swordRY = swordRest.ry;
+        let shieldPZ = shieldRest.pz;
+        let shieldRY = shieldRest.ry;
+        let wLambda = 13;
 
         if (isAttacking) {
-          // Authentic AoE 3-Phase Sword Slash & Shield Defense
-          const slashCycle = (time * 2.2) % 1.0;
-          if (slashCycle < 0.35) {
-            // Windup: raises sword, braces shield to chin
-            const p = slashCycle / 0.35;
-            if (swordPivot) {
-              swordPivot.rotation.x = -p * 1.15;
-              swordPivot.rotation.y = -p * 0.45;
-            }
-            if (shieldPivot) {
-              shieldPivot.position.z = 0.12 + p * 0.1;
-              shieldPivot.rotation.y = 0.35;
-            }
-            if (torso) torso.rotation.y = -p * 0.28;
-          } else if (slashCycle < 0.58) {
-            // Explosive downward diagonal cut!
-            const p = (slashCycle - 0.35) / 0.23;
-            if (swordPivot) {
-              swordPivot.rotation.x = -1.15 + p * 2.45;
-              swordPivot.rotation.y = -0.45 + p * 0.95;
-            }
-            if (shieldPivot) shieldPivot.position.z = 0.22;
-            if (torso) {
-              torso.rotation.y = -0.28 + p * 0.65;
-              torso.position.z = p * 0.12;
-            }
+          const p = anim.attackPhase;
+          const punch = anim.hitPulse * 0.22;
+          if (p < 0.34) {
+            const e = smoothstep(p / 0.34);
+            swordRX = swordRest.rx - e * 1.12;
+            swordRY = swordRest.ry - e * 0.42;
+            shieldPZ = shieldRest.pz + e * 0.09;
+            shieldRY = shieldRest.ry + e * 0.32;
+            torsoTargetRY = torsoRest.ry - e * 0.26;
+            torsoTargetPZ = torsoRest.pz - e * 0.04;
+          } else if (p < 0.56) {
+            const e = easeOutCubic((p - 0.34) / 0.22);
+            swordRX = swordRest.rx - 1.12 + e * 2.38 + punch;
+            swordRY = swordRest.ry - 0.42 + e * 0.90;
+            shieldPZ = shieldRest.pz + 0.09;
+            shieldRY = shieldRest.ry + 0.32;
+            torsoTargetRY = torsoRest.ry - 0.26 + e * 0.62;
+            torsoTargetPZ = torsoRest.pz - 0.04 + e * 0.14 + punch * 0.2;
+            lLegTargetRX = lLegRest.rx + e * 0.28;
+            rLegTargetRX = rLegRest.rx - e * 0.28;
+            wLambda = 24;
+            torsoLambda = 20;
           } else {
-            // Recovery back to guard
-            const p = (slashCycle - 0.58) / 0.42;
-            if (swordPivot) {
-              swordPivot.rotation.x = 1.3 * (1.0 - p);
-              swordPivot.rotation.y = 0.5 * (1.0 - p);
-            }
-            if (shieldPivot) shieldPivot.position.z = 0.22 - p * 0.1;
-            if (torso) {
-              torso.rotation.y = 0.37 * (1.0 - p);
-              torso.position.z = 0.12 * (1.0 - p);
-            }
+            const e = smoothstep((p - 0.56) / 0.44);
+            swordRX = swordRest.rx + 1.26 * (1 - e);
+            swordRY = swordRest.ry + 0.48 * (1 - e);
+            shieldPZ = shieldRest.pz + 0.09 * (1 - e);
+            shieldRY = shieldRest.ry + 0.32 * (1 - e);
+            torsoTargetRY = torsoRest.ry + 0.36 * (1 - e);
+            torsoTargetPZ = torsoRest.pz + 0.10 * (1 - e);
+            lLegTargetRX = lLegRest.rx + 0.28 * (1 - e);
+            rLegTargetRX = rLegRest.rx - 0.28 * (1 - e);
           }
-        } else if (unit.state === 'moving') {
-          if (swordPivot) swordPivot.rotation.x = Math.sin(time * 9.5) * 0.3;
-          if (shieldPivot) shieldPivot.position.z = 0.12;
-        } else {
-          if (swordPivot) swordPivot.rotation.set(0, 0, 0);
-          if (shieldPivot) {
-            shieldPivot.position.set(-0.3, 0.54, 0.1);
-            shieldPivot.rotation.set(0, 0, 0);
-          }
+        } else if (isMoving) {
+          swordRX = swordRest.rx + Math.sin(cycle) * 0.28 * wb;
+          shieldPZ = shieldRest.pz + 0.03 * wb;
+        }
+
+        if (swordPivot) {
+          swordPivot.rotation.x = damp(swordPivot.rotation.x, swordRX, wLambda, dt);
+          swordPivot.rotation.y = damp(swordPivot.rotation.y, swordRY, wLambda, dt);
+        }
+        if (shieldPivot) {
+          shieldPivot.position.x = damp(shieldPivot.position.x, shieldRest.px, 12, dt);
+          shieldPivot.position.y = damp(shieldPivot.position.y, shieldRest.py, 12, dt);
+          shieldPivot.position.z = damp(shieldPivot.position.z, shieldPZ, 12, dt);
+          shieldPivot.rotation.y = damp(shieldPivot.rotation.y, shieldRY, 12, dt);
         }
         break;
       }
 
       case 'spearman': {
         const pikePivot = this.getNamedPart(group, 'pike_pivot');
+        const pikeRest = this.getPartRest(anim, 'pike_pivot', { px: 0.24, py: 0.52, pz: 0.12, rx: 0, ry: 0, rz: 0 });
+
+        let pikePZ = pikeRest.pz;
+        let pikeRX = pikeRest.rx;
+        let pLambda = 13;
 
         if (isAttacking) {
-          // Authentic AoE Phalanx Pike Thrust
-          const thrustCycle = (time * 2.0) % 1.0;
-          if (thrustCycle < 0.3) {
-            // Coil back
-            const p = thrustCycle / 0.3;
-            if (pikePivot) pikePivot.position.z = 0.15 - p * 0.28;
-            if (torso) torso.position.z = -p * 0.1;
-          } else if (thrustCycle < 0.52) {
-            // Deep lunging forward thrust!
-            const p = (thrustCycle - 0.3) / 0.22;
-            if (pikePivot) {
-              pikePivot.position.z = -0.13 + p * 1.05;
-              pikePivot.rotation.x = Math.PI / 18 - p * 0.08;
-            }
-            if (torso) torso.position.z = -0.1 + p * 0.3;
-            if (lLeg) lLeg.rotation.x = p * 0.42;
-            if (rLeg) rLeg.rotation.x = -p * 0.42;
+          const p = anim.attackPhase;
+          const punch = anim.hitPulse * 0.18;
+          if (p < 0.32) {
+            const e = smoothstep(p / 0.32);
+            pikePZ = pikeRest.pz - e * 0.24;
+            pikeRX = pikeRest.rx + e * 0.12;
+            torsoTargetPZ = torsoRest.pz - e * 0.08;
+          } else if (p < 0.52) {
+            const e = easeOutCubic((p - 0.32) / 0.20);
+            pikePZ = pikeRest.pz - 0.24 + e * 0.92 + punch;
+            pikeRX = pikeRest.rx + 0.12 - e * 0.08;
+            torsoTargetPZ = torsoRest.pz - 0.08 + e * 0.24;
+            lLegTargetRX = lLegRest.rx + e * 0.38;
+            rLegTargetRX = rLegRest.rx - e * 0.38;
+            pLambda = 24;
+            torsoLambda = 20;
           } else {
-            // Retract
-            const p = (thrustCycle - 0.52) / 0.48;
-            if (pikePivot) {
-              pikePivot.position.z = 0.92 - p * 0.77;
-              pikePivot.rotation.x = Math.PI / 18;
-            }
-            if (torso) torso.position.z = 0.2 * (1.0 - p);
-            if (lLeg) lLeg.rotation.x = 0.42 * (1.0 - p);
-            if (rLeg) rLeg.rotation.x = -0.42 * (1.0 - p);
+            const e = smoothstep((p - 0.52) / 0.48);
+            pikePZ = pikeRest.pz + 0.68 * (1 - e);
+            pikeRX = pikeRest.rx + 0.04 * (1 - e);
+            torsoTargetPZ = torsoRest.pz + 0.16 * (1 - e);
+            lLegTargetRX = lLegRest.rx + 0.38 * (1 - e);
+            rLegTargetRX = rLegRest.rx - 0.38 * (1 - e);
           }
         } else if (isMoving) {
-          if (pikePivot) {
-            // Held upright in march
-            pikePivot.position.set(0.28, 0.6, 0.15);
-            pikePivot.rotation.x = Math.PI / 16 + Math.sin(time * 9.5) * 0.08;
-          }
-        } else {
-          if (pikePivot) {
-            pikePivot.position.set(0.28, 0.6, 0.15);
-            pikePivot.rotation.set(0, 0, 0);
-          }
+          pikeRX = pikeRest.rx + (0.14 + Math.sin(cycle) * 0.08) * wb;
+        }
+
+        if (pikePivot) {
+          pikePivot.position.x = damp(pikePivot.position.x, pikeRest.px, 12, dt);
+          pikePivot.position.y = damp(pikePivot.position.y, pikeRest.py, 12, dt);
+          pikePivot.position.z = damp(pikePivot.position.z, pikePZ, pLambda, dt);
+          pikePivot.rotation.x = damp(pikePivot.rotation.x, pikeRX, pLambda, dt);
         }
         break;
       }
 
       case 'ranged_infantry': {
         const bowPivot = this.getNamedPart(group, 'bow_pivot');
+        const bowRest = this.getPartRest(anim, 'bow_pivot', { px: 0.22, py: 0.48, pz: 0.18, rx: 0, ry: 0, rz: 0 });
+
+        let bowPZ = bowRest.pz;
+        let bowRX = bowRest.rx;
+        let bLambda = 13;
 
         if (isAttacking) {
-          // Authentic AoE 4-Phase Archery Sequence (Nock -> Draw -> Hold -> Loose)
-          const archerCycle = (time * 1.8) % 1.0;
-          if (archerCycle < 0.42) {
-            // Phase 1: Draw string back to cheek, torso turns sideways into firing stance
-            const p = archerCycle / 0.42;
-            if (bowPivot) {
-              bowPivot.position.z = 0.18 - p * 0.25;
-              bowPivot.rotation.x = -p * (Math.PI / 9);
-            }
-            if (torso) torso.rotation.y = p * 0.45;
-          } else if (archerCycle < 0.65) {
-            // Phase 2: Steady aim at target with tense bowstring
-            if (bowPivot) {
-              bowPivot.position.z = -0.07;
-              bowPivot.rotation.x = -Math.PI / 9;
-            }
-            if (torso) torso.rotation.y = 0.45;
-          } else if (archerCycle < 0.78) {
-            // Phase 3: Loose / Release! Bow kicks forward with recoil
-            const p = (archerCycle - 0.65) / 0.13;
-            if (bowPivot) {
-              bowPivot.position.z = -0.07 + p * 0.18;
-              bowPivot.rotation.x = -Math.PI / 9 + p * 0.1;
-            }
-            if (torso) torso.rotation.y = 0.45 - p * 0.2;
+          const p = anim.attackPhase;
+          const kick = anim.hitPulse * 0.12;
+          if (p < 0.45) {
+            const e = smoothstep(p / 0.45);
+            bowPZ = bowRest.pz - e * 0.22;
+            bowRX = bowRest.rx - e * 0.30;
+            torsoTargetRY = torsoRest.ry + e * 0.42;
+          } else if (p < 0.68) {
+            const steadyTremor = Math.sin(time * 9 + anim.phaseOffset) * 0.008;
+            bowPZ = bowRest.pz - 0.22 + steadyTremor;
+            bowRX = bowRest.rx - 0.30;
+            torsoTargetRY = torsoRest.ry + 0.42;
+          } else if (p < 0.80) {
+            const e = easeOutCubic((p - 0.68) / 0.12);
+            bowPZ = bowRest.pz - 0.22 + e * 0.18 + kick;
+            bowRX = bowRest.rx - 0.30 + e * 0.14;
+            torsoTargetRY = torsoRest.ry + 0.42 - e * 0.18;
+            bLambda = 24;
           } else {
-            // Phase 4: Re-nock arrow from hip quiver
-            const p = (archerCycle - 0.78) / 0.22;
-            if (bowPivot) {
-              bowPivot.position.z = 0.11 + p * 0.07;
-              bowPivot.rotation.x = 0;
-            }
-            if (torso) torso.rotation.y = 0.25 * (1.0 - p);
+            const e = smoothstep((p - 0.80) / 0.20);
+            bowPZ = bowRest.pz - 0.04 * (1 - e);
+            bowRX = bowRest.rx - 0.16 * (1 - e);
+            torsoTargetRY = torsoRest.ry + 0.24 * (1 - e);
           }
         } else if (isMoving) {
-          if (bowPivot) {
-            bowPivot.position.set(0.28, 0.55, 0.18);
-            bowPivot.rotation.x = Math.sin(time * 9.5) * 0.15;
-          }
-        } else {
-          if (bowPivot) {
-            bowPivot.position.set(0.28, 0.55, 0.18);
-            bowPivot.rotation.set(0, 0, 0);
-          }
+          bowRX = bowRest.rx + Math.sin(cycle) * 0.15 * wb;
+        }
+
+        if (bowPivot) {
+          bowPivot.position.x = damp(bowPivot.position.x, bowRest.px, 12, dt);
+          bowPivot.position.y = damp(bowPivot.position.y, bowRest.py, 12, dt);
+          bowPivot.position.z = damp(bowPivot.position.z, bowPZ, bLambda, dt);
+          bowPivot.rotation.x = damp(bowPivot.rotation.x, bowRX, bLambda, dt);
         }
         break;
       }
@@ -2057,65 +2323,77 @@ export class GameRenderer {
         const legBL = this.getNamedPart(group, 'horse_leg_bl');
         const legBR = this.getNamedPart(group, 'horse_leg_br');
 
-        const baseHorseY = unit.type === 'cavalry' ? 0.55 : 0.52;
-        const lanceOffset = unit.type === 'cavalry' ? { x: 0.28, y: 0.98, z: 0.1 } : { x: 0.24, y: 0.88, z: 0.1 };
+        const horseRest = this.getPartRest(anim, 'horse_body', { px: 0, py: 0.55, pz: 0, rx: 0, ry: 0, rz: 0 });
+        const neckRest = this.getPartRest(anim, 'horse_neck', { px: 0, py: 0.12, pz: 0.42, rx: 0, ry: 0, rz: 0 });
+        const lanceRest = this.getPartRest(anim, 'lance_pivot', {
+          px: unit.type === 'cavalry' ? 0.28 : 0.24,
+          py: unit.type === 'cavalry' ? 0.98 : 0.88,
+          pz: 0.1,
+          rx: -0.32,
+          ry: 0,
+          rz: 0
+        });
 
-        if (unit.state === 'attacking') {
-          // Warhorse Rearing Up & Forward Couched Lance Thrust
-          const rearCycle = Math.sin(time * 9);
-          if (horse) {
-            horse.rotation.x = -0.22 + rearCycle * 0.1;
-            horse.position.y = baseHorseY + 0.12 + Math.max(0, rearCycle) * 0.08;
-          }
-          if (horseNeck) horseNeck.rotation.x = -0.15;
-          if (lancePivot) {
-            // Forward couched thrust! Level with target
-            lancePivot.position.set(lanceOffset.x, lanceOffset.y, lanceOffset.z + 0.25 + rearCycle * 0.35);
-            lancePivot.rotation.x = -0.05 + rearCycle * 0.08;
-          }
-          // Hooves flail slightly when rearing
-          if (legFL) legFL.rotation.x = 0.35 + rearCycle * 0.2;
-          if (legFR) legFR.rotation.x = 0.2 - rearCycle * 0.2;
-          if (legBL) legBL.rotation.x = -0.25;
-          if (legBR) legBR.rotation.x = -0.25;
-        } else if (isMoving && !isStationary) {
-          // Authentic 4-Beat Equine Gallop Cadence
-          const gallop = time * 13.0;
-          const strideL = Math.sin(gallop);
-          const strideR = Math.sin(gallop + 0.7);
+        let horsePY = horseRest.py;
+        let horseRX = horseRest.rx;
+        let neckRX = neckRest.rx + breath * 0.03;
+        let lancePZ = lanceRest.pz;
+        let lanceRX = lanceRest.rx;
+        let flRX = 0, frRX = 0, blRX = 0, brRX = 0;
+        let cLambda = 12;
 
-          if (legFL) legFL.rotation.x = strideL * 0.65;
-          if (legFR) legFR.rotation.x = strideR * 0.65;
-          if (legBL) legBL.rotation.x = -strideL * 0.65;
-          if (legBR) legBR.rotation.x = -strideR * 0.65;
+        if (isAttacking) {
+          const p = anim.attackPhase;
+          const punch = anim.hitPulse * 0.22;
+          let lunge = 0;
+          if (p < 0.35) {
+            lunge = -smoothstep(p / 0.35) * 0.45;
+          } else if (p < 0.58) {
+            lunge = -0.45 + easeOutCubic((p - 0.35) / 0.23) * 1.45;
+            cLambda = 22;
+          } else {
+            lunge = 1.0 * (1 - smoothstep((p - 0.58) / 0.42));
+          }
+          horseRX = horseRest.rx - Math.max(0, -lunge * 0.36) + Math.max(0, lunge) * 0.08;
+          horsePY = horseRest.py + Math.max(0, -lunge * 0.22) + Math.max(0, lunge) * 0.05;
+          neckRX = neckRest.rx - 0.12 - lunge * 0.08;
+          lancePZ = lanceRest.pz + 0.18 + lunge * 0.32 + punch * 0.3;
+          lanceRX = lanceRest.rx + 0.26 + lunge * 0.08;
+          flRX = 0.28 + lunge * 0.22;
+          frRX = 0.18 - lunge * 0.14;
+          blRX = -0.20 - lunge * 0.10;
+          brRX = -0.20 - lunge * 0.10;
+        } else if (wb > 0.01) {
+          // Authentic 4-beat equine gallop cadence driven by real movement speed
+          const g = anim.walkCycle;
+          const isCharging = unit.state === 'attacking';
+          blRX = Math.sin(g) * 0.62 * wb;
+          brRX = Math.sin(g + 0.9) * 0.62 * wb;
+          flRX = Math.sin(g + 2.1) * 0.66 * wb;
+          frRX = Math.sin(g + 3.0) * 0.66 * wb;
 
-          if (horse) {
-            horse.position.y = baseHorseY + Math.abs(Math.sin(gallop)) * 0.08;
-            horse.rotation.x = Math.sin(gallop) * 0.04;
-          }
-          if (horseNeck) {
-            horseNeck.rotation.x = Math.sin(gallop * 2) * 0.06;
-          }
-          if (lancePivot) {
-            lancePivot.position.set(lanceOffset.x, lanceOffset.y, lanceOffset.z);
-            lancePivot.rotation.x = -0.25 + Math.sin(time * 7) * 0.05;
-          }
-        } else {
-          // Standing idle horse - completely level, zero pitch
-          if (horse) {
-            horse.rotation.x = 0;
-            horse.position.y = baseHorseY;
-          }
-          if (horseNeck) horseNeck.rotation.x = Math.sin(time * 1.8) * 0.03;
-          if (lancePivot) {
-            lancePivot.position.set(lanceOffset.x, lanceOffset.y, lanceOffset.z);
-            lancePivot.rotation.x = -0.32; // Relaxed natural forward tilt (pointing forward and slightly up, ~18°)
-          }
-          if (legFL) legFL.rotation.x = 0;
-          if (legFR) legFR.rotation.x = 0;
-          if (legBL) legBL.rotation.x = 0;
-          if (legBR) legBR.rotation.x = 0;
+          horsePY = horseRest.py + Math.abs(Math.sin(g)) * 0.075 * wb;
+          horseRX = horseRest.rx + Math.sin(g) * 0.045 * wb;
+          neckRX = neckRest.rx + Math.sin(g * 2) * 0.06 * wb + (isCharging ? 0.08 * wb : 0);
+          lancePZ = lanceRest.pz + (isCharging ? 0.14 * wb : 0);
+          lanceRX = lanceRest.rx + (isCharging ? 0.24 * wb : 0.07 * wb) + Math.sin(g) * 0.045 * wb;
         }
+
+        if (horse) {
+          horse.position.y = damp(horse.position.y, horsePY, cLambda, dt);
+          horse.rotation.x = damp(horse.rotation.x, horseRX, cLambda, dt);
+        }
+        if (horseNeck) horseNeck.rotation.x = damp(horseNeck.rotation.x, neckRX, 12, dt);
+        if (lancePivot) {
+          lancePivot.position.x = damp(lancePivot.position.x, lanceRest.px, 12, dt);
+          lancePivot.position.y = damp(lancePivot.position.y, lanceRest.py, 12, dt);
+          lancePivot.position.z = damp(lancePivot.position.z, lancePZ, cLambda, dt);
+          lancePivot.rotation.x = damp(lancePivot.rotation.x, lanceRX, cLambda, dt);
+        }
+        if (legFL) legFL.rotation.x = damp(legFL.rotation.x, flRX, 14, dt);
+        if (legFR) legFR.rotation.x = damp(legFR.rotation.x, frRX, 14, dt);
+        if (legBL) legBL.rotation.x = damp(legBL.rotation.x, blRX, 14, dt);
+        if (legBR) legBR.rotation.x = damp(legBR.rotation.x, brRX, 14, dt);
         break;
       }
 
@@ -2127,107 +2405,152 @@ export class GameRenderer {
         const wheelBL = this.getNamedPart(group, 'wheel_bl');
         const wheelBR = this.getNamedPart(group, 'wheel_br');
 
+        const armRest = this.getPartRest(anim, 'arm_pivot', { px: 0, py: 0, pz: 0, rx: -Math.PI / 4.2, ry: 0, rz: 0 });
+        const chassisRest = this.getPartRest(anim, 'siege_chassis', { px: 0, py: 0.32, pz: 0, rx: 0, ry: 0, rz: 0 });
+
+        let armRX = armRest.rx;
+        let chassisPY = chassisRest.py;
+        let chassisPZ = chassisRest.pz;
+        let chassisRX = chassisRest.rx;
+        let sLambda = 10;
+
         if (isMoving) {
-          // Continuous 4-wheel rotation when rolling across battlefield
-          const rollRate = dt * 6.5;
+          // Proportional wheel rotation matching actual ground distance traveled
+          const wheelDelta = Math.min(0.4, anim.frameDistMoved / 0.36);
+          anim.wheelAngle += wheelDelta;
           [wheelFL, wheelFR, wheelBL, wheelBR].forEach(w => {
-            if (w) w.rotation.x += rollRate;
+            if (w) w.rotation.x = anim.wheelAngle;
           });
-          if (armPivot) armPivot.rotation.x = -Math.PI / 4.2 + Math.sin(time * 8) * 0.05;
-          if (chassis) chassis.position.y = 0.32 + Math.sin(time * 12) * 0.015;
+          armRX = armRest.rx + Math.sin(anim.wheelAngle * 1.4) * 0.04;
+          chassisPY = chassisRest.py + Math.abs(Math.sin(anim.wheelAngle * 2.0)) * 0.015;
         } else if (isAttacking) {
-          // Authentic AoE Mangonel / Onager Launch & Recoil
-          const launchCycle = (time * 1.4) % 1.0;
-          if (launchCycle < 0.55) {
-            // Arm winching back down
-            const p = launchCycle / 0.55;
-            if (armPivot) armPivot.rotation.x = -Math.PI / 4.2 - p * 0.45;
-            if (chassis) chassis.position.z = 0;
-          } else if (launchCycle < 0.72) {
-            // Explosive release! Arm snaps forward 125° and slams crossbeam
-            const p = (launchCycle - 0.55) / 0.17;
-            if (armPivot) armPivot.rotation.x = -Math.PI / 4.2 - 0.45 + p * 1.5;
-            // Massive chassis recoil backwards!
-            if (chassis) {
-              chassis.position.z = -p * 0.18;
-              chassis.rotation.x = -p * 0.08;
-            }
+          // Synced to full bombard cooldown so the catapult winches back smoothly before each real launch
+          const p = anim.attackPhase;
+          const recoil = anim.hitPulse * 0.14;
+          if (p < 0.62) {
+            const e = smoothstep(p / 0.62);
+            armRX = armRest.rx - e * 0.52;
+            chassisPZ = chassisRest.pz - recoil;
+          } else if (p < 0.74) {
+            const e = easeOutCubic((p - 0.62) / 0.12);
+            armRX = armRest.rx - 0.52 + e * 1.55;
+            chassisPZ = chassisRest.pz - e * 0.18 - recoil * 0.5;
+            chassisRX = chassisRest.rx - e * 0.08;
+            anim.wheelAngle -= dt * 1.6;
             [wheelFL, wheelFR, wheelBL, wheelBR].forEach(w => {
-              if (w) w.rotation.x -= p * 0.2;
+              if (w) w.rotation.x = anim.wheelAngle;
             });
+            sLambda = 24;
           } else {
-            // Recoil settling
-            const p = (launchCycle - 0.72) / 0.28;
-            if (armPivot) armPivot.rotation.x = 0.8 - p * (0.8 + Math.PI / 4.2);
-            if (chassis) {
-              chassis.position.z = -0.18 * (1.0 - p);
-              chassis.rotation.x = -0.08 * (1.0 - p);
-            }
+            const e = smoothstep((p - 0.74) / 0.26);
+            armRX = armRest.rx + 1.03 * (1 - e);
+            chassisPZ = chassisRest.pz - 0.18 * (1 - e) - recoil * 0.3;
+            chassisRX = chassisRest.rx - 0.08 * (1 - e);
           }
-        } else {
-          if (armPivot) armPivot.rotation.x = -Math.PI / 4.2;
-          if (chassis) {
-            chassis.position.set(0, 0.32, 0);
-            chassis.rotation.set(0, 0, 0);
-          }
+        } else if (anim.hitPulse > 0.01) {
+          chassisPZ = chassisRest.pz - anim.hitPulse * 0.12;
+          chassisRX = chassisRest.rx - anim.hitPulse * 0.05;
+        }
+
+        if (armPivot) armPivot.rotation.x = damp(armPivot.rotation.x, armRX, sLambda, dt);
+        if (chassis) {
+          chassis.position.y = damp(chassis.position.y, chassisPY, 12, dt);
+          chassis.position.z = damp(chassis.position.z, chassisPZ, sLambda, dt);
+          chassis.rotation.x = damp(chassis.rotation.x, chassisRX, sLambda, dt);
         }
         break;
       }
 
       case 'advanced_unit': {
         const halberdPivot = this.getNamedPart(group, 'halberd_pivot');
+        const halberdRest = this.getPartRest(anim, 'halberd_pivot', { px: 0.28, py: 0.52, pz: 0.16, rx: 0, ry: 0, rz: 0 });
+
+        let halberdPY = halberdRest.py;
+        let halberdRX = halberdRest.rx;
+        let hLambda = 13;
 
         if (isAttacking) {
-          // Authentic AoE Champion Two-Handed Halberd Cleave
-          const cleaveCycle = (time * 1.9) % 1.0;
-          if (cleaveCycle < 0.42) {
-            // Lifts massive halberd blade high over helmet
-            const p = cleaveCycle / 0.42;
-            if (halberdPivot) {
-              halberdPivot.rotation.x = -p * 1.55;
-              halberdPivot.position.y = 0.95 + p * 0.25;
-            }
-            if (torso) {
-              torso.rotation.y = -p * 0.35;
-              torso.position.y = 0.62 + p * 0.05;
-            }
-          } else if (cleaveCycle < 0.62) {
-            // Powerful downward cleave!
-            const p = (cleaveCycle - 0.42) / 0.2;
-            if (halberdPivot) {
-              halberdPivot.rotation.x = -1.55 + p * 2.85;
-              halberdPivot.position.y = 1.2 - p * 0.45;
-            }
-            if (torso) {
-              torso.rotation.y = -0.35 + p * 0.75;
-              torso.position.y = 0.67 - p * 0.1;
-              torso.position.z = p * 0.16;
-            }
-            if (lLeg) lLeg.rotation.x = p * 0.35;
-            if (rLeg) rLeg.rotation.x = -p * 0.35;
+          // Royal Guard Two-Handed Halberd Cleave anchored to TRUE rest coordinates (no torso/halberd teleport!)
+          const p = anim.attackPhase;
+          const punch = anim.hitPulse * 0.2;
+          if (p < 0.40) {
+            const e = smoothstep(p / 0.40);
+            halberdRX = halberdRest.rx - e * 1.48;
+            halberdPY = halberdRest.py + e * 0.16;
+            torsoTargetRY = torsoRest.ry - e * 0.32;
+            torsoTargetPY = torsoRest.py + e * 0.04;
+            torsoTargetPZ = torsoRest.pz - e * 0.04;
+          } else if (p < 0.60) {
+            const e = easeOutCubic((p - 0.40) / 0.20);
+            halberdRX = halberdRest.rx - 1.48 + e * 2.75 + punch;
+            halberdPY = halberdRest.py + 0.16 - e * 0.24;
+            torsoTargetRY = torsoRest.ry - 0.32 + e * 0.72;
+            torsoTargetPY = torsoRest.py + 0.04 - e * 0.07;
+            torsoTargetPZ = torsoRest.pz - 0.04 + e * 0.16 + punch * 0.2;
+            lLegTargetRX = lLegRest.rx + e * 0.32;
+            rLegTargetRX = rLegRest.rx - e * 0.32;
+            hLambda = 24;
+            torsoLambda = 20;
           } else {
-            // Recovery
-            const p = (cleaveCycle - 0.62) / 0.38;
-            if (halberdPivot) {
-              halberdPivot.rotation.x = 1.3 * (1.0 - p);
-              halberdPivot.position.y = 0.75 + p * 0.2;
-            }
-            if (torso) {
-              torso.rotation.y = 0.4 * (1.0 - p);
-              torso.position.y = 0.57 + p * 0.05;
-              torso.position.z = 0.16 * (1.0 - p);
-            }
-            if (lLeg) lLeg.rotation.x = 0.35 * (1.0 - p);
-            if (rLeg) rLeg.rotation.x = -0.35 * (1.0 - p);
+            const e = smoothstep((p - 0.60) / 0.40);
+            halberdRX = halberdRest.rx + 1.27 * (1 - e);
+            halberdPY = halberdRest.py - 0.08 * (1 - e);
+            torsoTargetRY = torsoRest.ry + 0.40 * (1 - e);
+            torsoTargetPY = torsoRest.py - 0.03 * (1 - e);
+            torsoTargetPZ = torsoRest.pz + 0.12 * (1 - e);
+            lLegTargetRX = lLegRest.rx + 0.32 * (1 - e);
+            rLegTargetRX = rLegRest.rx - 0.32 * (1 - e);
           }
-        } else if (unit.state === 'moving') {
-          if (halberdPivot) halberdPivot.rotation.x = Math.sin(time * 9.5) * 0.25;
-        } else {
-          if (halberdPivot) {
-            halberdPivot.position.set(0.38, 0.95, 0.18);
-            halberdPivot.rotation.set(0, 0, 0);
-          }
+        } else if (isMoving) {
+          halberdRX = halberdRest.rx + Math.sin(cycle) * 0.24 * wb;
         }
+
+        if (halberdPivot) {
+          halberdPivot.position.x = damp(halberdPivot.position.x, halberdRest.px, 12, dt);
+          halberdPivot.position.y = damp(halberdPivot.position.y, halberdPY, hLambda, dt);
+          halberdPivot.position.z = damp(halberdPivot.position.z, halberdRest.pz, 12, dt);
+          halberdPivot.rotation.x = damp(halberdPivot.rotation.x, halberdRX, hLambda, dt);
+        }
+        break;
+      }
+
+      case 'trade_cart': {
+        const chassis = this.getNamedPart(group, 'siege_chassis');
+        const wheelFL = this.getNamedPart(group, 'wheel_fl');
+        const wheelFR = this.getNamedPart(group, 'wheel_fr');
+        const horse = this.getNamedPart(group, 'horse_body');
+        const horseNeck = this.getNamedPart(group, 'horse_neck');
+        const legFL = this.getNamedPart(group, 'horse_leg_fl');
+        const legFR = this.getNamedPart(group, 'horse_leg_fr');
+        const legBL = this.getNamedPart(group, 'horse_leg_bl');
+        const legBR = this.getNamedPart(group, 'horse_leg_br');
+
+        const chassisRest = this.getPartRest(anim, 'siege_chassis', { px: 0, py: 0.42, pz: -0.25, rx: 0, ry: 0, rz: 0 });
+        const horseRest = this.getPartRest(anim, 'horse_body', { px: 0, py: 0.55, pz: 0, rx: 0, ry: 0, rz: 0 });
+        const neckRest = this.getPartRest(anim, 'horse_neck', { px: 0, py: 0.12, pz: 0.42, rx: 0, ry: 0, rz: 0 });
+
+        if (isMoving) {
+          anim.wheelAngle += Math.min(0.4, anim.frameDistMoved / 0.38);
+          if (wheelFL) wheelFL.rotation.x = anim.wheelAngle;
+          if (wheelFR) wheelFR.rotation.x = anim.wheelAngle;
+        }
+        if (chassis) {
+          const rock = wb > 0.01 ? Math.sin(anim.wheelAngle * 2.0) * 0.014 * wb : 0;
+          chassis.position.y = damp(chassis.position.y, chassisRest.py + Math.abs(rock), 12, dt);
+          chassis.rotation.z = damp(chassis.rotation.z, rock * 1.2, 10, dt);
+        }
+
+        const g = anim.walkCycle;
+        if (horse) {
+          horse.position.y = damp(horse.position.y, horseRest.py + Math.abs(Math.sin(g)) * 0.045 * wb, 12, dt);
+        }
+        if (horseNeck) {
+          horseNeck.rotation.x = damp(horseNeck.rotation.x, neckRest.rx + breath * 0.03 + Math.sin(g) * 0.05 * wb, 10, dt);
+        }
+        if (legFL) legFL.rotation.x = damp(legFL.rotation.x, Math.sin(g) * 0.45 * wb, 14, dt);
+        if (legFR) legFR.rotation.x = damp(legFR.rotation.x, Math.sin(g + Math.PI) * 0.45 * wb, 14, dt);
+        if (legBL) legBL.rotation.x = damp(legBL.rotation.x, Math.sin(g + Math.PI) * 0.45 * wb, 14, dt);
+        if (legBR) legBR.rotation.x = damp(legBR.rotation.x, Math.sin(g) * 0.45 * wb, 14, dt);
         break;
       }
 
@@ -2239,33 +2562,39 @@ export class GameRenderer {
         const dragonTail = this.getNamedPart(group, 'dragon_tail');
         const flameEmitter = this.getNamedPart(group, 'flame_emitter');
 
-        // Wings flap dynamically: faster flap while moving
-        const flapRate = isMoving ? 0.016 : 0.011;
-        const flap = Math.sin(now * flapRate) * 0.62;
+        // Smooth per-dragon flap cycle (no global lockstep, no frequency jump)
+        if (group.userData.wingPhase === undefined) group.userData.wingPhase = anim.phaseOffset;
+        const flapRate = (11.0 + wb * 5.0) * anim.rateScale;
+        group.userData.wingPhase += flapRate * dt;
+        const wp = group.userData.wingPhase;
+        const flap = Math.sin(wp) * 0.62;
         if (leftWing) {
           leftWing.rotation.z = flap;
-          leftWing.rotation.y = Math.sin(now * flapRate * 0.5) * 0.18;
+          leftWing.rotation.y = Math.sin(wp * 0.5) * 0.18;
         }
         if (rightWing) {
           rightWing.rotation.z = -flap;
-          rightWing.rotation.y = -Math.sin(now * flapRate * 0.5) * 0.18;
+          rightWing.rotation.y = -Math.sin(wp * 0.5) * 0.18;
         }
 
         // Serpentine tail swaying in the slipstream
         if (dragonTail) {
-          dragonTail.rotation.y = Math.sin(now * 0.005) * 0.35;
-          dragonTail.rotation.z = Math.cos(now * 0.004) * 0.15;
+          dragonTail.rotation.y = Math.sin(time * 5.0 + anim.phaseOffset) * 0.35;
+          dragonTail.rotation.z = Math.cos(time * 4.0 + anim.phaseOffset) * 0.15;
+        }
+
+        const jawTarget = isAttacking ? 0.42 + anim.hitPulse * 0.08 : 0.0;
+        const neckTarget = isAttacking ? 0.22 + Math.sin(time * 12 + anim.phaseOffset) * 0.07 : 0.0;
+        const emitterScale = isAttacking ? 1.55 + Math.sin(time * 35 + anim.phaseOffset) * 0.35 : 1.0;
+
+        if (dragonJaw) dragonJaw.rotation.x = damp(dragonJaw.rotation.x, jawTarget, 12, dt);
+        if (dragonNeck) dragonNeck.rotation.x = damp(dragonNeck.rotation.x, neckTarget, 10, dt);
+        if (flameEmitter) {
+          const curScale = damp(flameEmitter.scale.x, emitterScale, 14, dt);
+          flameEmitter.scale.set(curScale, curScale, curScale);
         }
 
         if (isAttacking) {
-          // Open jaw wide & lunge neck toward target!
-          if (dragonJaw) dragonJaw.rotation.x = 0.42;
-          if (dragonNeck) dragonNeck.rotation.x = 0.22 + Math.sin(now * 0.012) * 0.08;
-          if (flameEmitter) {
-            const glowScale = 1.6 + Math.sin(now * 0.035) * 0.4;
-            flameEmitter.scale.set(glowScale, glowScale, glowScale);
-          }
-
           // Continuous Fire Breath Stream!
           const lastBreath = this.lastDragonBreathTime.get(unit.id) || 0;
           if (now - lastBreath > 110) {
@@ -2281,13 +2610,27 @@ export class GameRenderer {
               this.spawnFireBreathParticle(emitterPos, targetPos);
             }
           }
-        } else {
-          // Relax jaw and neck to soaring posture
-          if (dragonJaw) dragonJaw.rotation.x = 0.0;
-          if (dragonNeck) dragonNeck.rotation.x = 0.0;
-          if (flameEmitter) flameEmitter.scale.set(1.0, 1.0, 1.0);
         }
         break;
+      }
+    }
+
+    // Apply unified smooth damping to humanoid base joints (guarantees zero popping on any transition)
+    if (isHumanoid) {
+      if (lLeg) lLeg.rotation.x = damp(lLeg.rotation.x, lLegTargetRX, 14, dt);
+      if (rLeg) rLeg.rotation.x = damp(rLeg.rotation.x, rLegTargetRX, 14, dt);
+      if (lShin) lShin.rotation.x = damp(lShin.rotation.x, lShinTargetRX, 14, dt);
+      if (rShin) rShin.rotation.x = damp(rShin.rotation.x, rShinTargetRX, 14, dt);
+      if (lArm) {
+        lArm.rotation.x = damp(lArm.rotation.x, lArmTargetRX, 12, dt);
+        lArm.rotation.z = damp(lArm.rotation.z, lArmTargetRZ, 12, dt);
+      }
+      if (torso) {
+        torso.position.y = damp(torso.position.y, torsoTargetPY, torsoLambda, dt);
+        torso.position.z = damp(torso.position.z, torsoTargetPZ, torsoLambda, dt);
+        torso.rotation.x = damp(torso.rotation.x, torsoTargetRX, torsoLambda, dt);
+        torso.rotation.y = damp(torso.rotation.y, torsoTargetRY, torsoLambda, dt);
+        torso.rotation.z = damp(torso.rotation.z, torsoTargetRZ, torsoLambda, dt);
       }
     }
   }
@@ -2461,6 +2804,11 @@ export class GameRenderer {
     if (u) {
       attackerType = u.type;
       const mesh = this.unitMeshes.get(attackerId);
+      if (mesh) {
+        const anim = this.getOrCreateUnitAnimState(mesh, u, performance.now(), mesh.visible);
+        anim.lastAttackHitAt = performance.now();
+        anim.hitPulse = 1.0;
+      }
       attackerPos = mesh ? mesh.position.clone() : new THREE.Vector3(u.x, u.type === 'dragon' ? 2.8 : 0.5, u.y);
       if (u.type === 'dragon') attackerPos.y += 0.8;
     } else {
